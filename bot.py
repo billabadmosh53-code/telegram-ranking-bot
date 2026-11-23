@@ -2,7 +2,7 @@
 Required env: BOT_TOKEN. Optional: PORT, DATABASE_PATH, GROQ_API_KEY, GROQ_MODEL.
 Run exactly one polling instance per token. Render: one Web Service instance.
 """
-import os, io, re, time, json, random, sqlite3, threading, logging, tempfile, socket, ipaddress, uuid
+import os, io, re, time, json, random, sqlite3, threading, logging, tempfile, socket, ipaddress, uuid, hashlib
 from datetime import date
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -98,6 +98,9 @@ def init_db():
         afk_cols = {r['name'] for r in c.execute('PRAGMA table_info(global_afk)').fetchall()}
         if 'media_type' not in afk_cols: c.execute("ALTER TABLE global_afk ADD COLUMN media_type TEXT DEFAULT ''")
         if 'media_file_id' not in afk_cols: c.execute("ALTER TABLE global_afk ADD COLUMN media_file_id TEXT DEFAULT ''")
+        quiz_cols = {r['name'] for r in c.execute('PRAGMA table_info(asked_quizzes)').fetchall()}
+        if 'question_text' not in quiz_cols:
+            c.execute("ALTER TABLE asked_quizzes ADD COLUMN question_text TEXT DEFAULT ''")
 
 def setting(chat, key, default='off'):
     with DB_LOCK, connect() as c:
@@ -115,6 +118,24 @@ def group(m): return m.chat.type in ('group', 'supergroup')
 def admin(chat, uid):
     try: return bot.get_chat_member(chat, uid).status in ('creator', 'administrator')
     except Exception: return False
+
+def has_admin_right(chat, uid, right):
+    try:
+        member = bot.get_chat_member(chat, uid)
+        if member.status == 'creator':
+            return True
+        if member.status != 'administrator':
+            return False
+        return getattr(member, right, False) is True
+    except Exception:
+        return False
+
+def bot_has_admin_right(chat, right):
+    try:
+        me = bot.get_me()
+        return has_admin_right(chat, me.id, right)
+    except Exception:
+        return False
 
 def can_promote(chat, uid):
     try:
@@ -219,1394 +240,7 @@ def target_id(m):
 def target_usage(m):
     return bot.reply_to(m, 'Reply to the user, or use a known @username or numeric Telegram user ID. A username must have been seen in this group before.')
 
-# ---------------- HEALTH SERVER & 3D LUDO MINI APP HOST ----------------
-LUDO3D_ROOMS = {}
-LUDO3D_LOCK = threading.Lock()
-
-LUDO3D_COLORS = [
-    {'key': 'R', 'name': 'Red', 'start': 0},
-    {'key': 'G', 'name': 'Green', 'start': 13},
-    {'key': 'Y', 'name': 'Yellow', 'start': 26},
-    {'key': 'B', 'name': 'Blue', 'start': 39},
-]
-
-LUDO3D_HTML = r'''<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Mishra 3D Ludo King</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>
-  * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
-  body {
-    margin: 0; padding: 0;
-    background: radial-gradient(circle at 50% 12%, #293b6b 0%, #11182c 65%, #080b14 100%);
-    color: #fff; font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    display: flex; flex-direction: column; align-items: center; min-height: 100vh; overflow-x: hidden;
-  }
-  .header {
-    width: 100%; max-width: 440px; padding: 10px 14px;
-    display: flex; justify-content: space-between; align-items: center;
-    background: rgba(255,255,255,0.06); backdrop-filter: blur(10px);
-    border-bottom: 1px solid rgba(255,215,0,0.22);
-  }
-  .title { font-weight: 900; font-size: 16px; letter-spacing: 0.6px; color: #ffd54f; text-shadow: 0 2px 10px rgba(255,213,79,0.5); }
-  .header-right { display: flex; align-items: center; gap: 7px; }
-  .room-badge { font-size: 11px; background: rgba(43,58,103,0.95); padding: 4px 10px; border-radius: 14px; color: #90caf9; font-weight: 700; border: 1px solid rgba(144,202,249,0.3); }
-  .sound-btn { background: rgba(255,255,255,0.12); border: none; color: #fff; border-radius: 50%; width: 30px; height: 30px; font-size: 15px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
-
-  .players-bar {
-    width: 100%; max-width: 440px; display: grid; grid-template-columns: repeat(2, 1fr);
-    gap: 8px; padding: 8px 12px;
-  }
-  .p-card {
-    background: linear-gradient(145deg, rgba(255,255,255,0.10), rgba(255,255,255,0.04));
-    border-radius: 16px; padding: 8px 11px;
-    display: flex; align-items: center; justify-content: space-between;
-    border: 2px solid rgba(255,255,255,0.08); transition: all 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  .p-card.active {
-    border-color: #ffd54f; background: linear-gradient(145deg, rgba(255,213,79,0.28), rgba(255,152,0,0.12));
-    box-shadow: 0 0 20px rgba(255, 213, 79, 0.45); transform: translateY(-2px) scale(1.02);
-  }
-  .p-info { display: flex; align-items: center; gap: 8px; overflow: hidden; }
-  .pawn-badge {
-    width: 20px; height: 20px; border-radius: 50%; flex-shrink: 0;
-    box-shadow: inset -3px -3px 5px rgba(0,0,0,0.45), inset 2px 2px 5px rgba(255,255,255,0.8), 0 3px 6px rgba(0,0,0,0.5);
-  }
-  .p-name { font-size: 12px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100px; }
-  .p-tag { font-size: 10px; color: #ffd54f; font-weight: 800; }
-  .p-score { font-size: 11px; color: #ffe082; font-weight: 800; background: rgba(0,0,0,0.3); padding: 2px 7px; border-radius: 10px; }
-
-  .board-stage {
-    width: 94vw; max-width: 416px; aspect-ratio: 1 / 1;
-    margin: 4px auto; perspective: 1050px;
-  }
-  .board-wrap {
-    width: 100%; height: 100%; padding: 11px; border-radius: 26px;
-    background: linear-gradient(145deg, #9c5728, #4d240b);
-    box-shadow: 0 24px 48px rgba(0,0,0,0.78), 0 5px 0 #2b1204, inset 0 2px 6px rgba(255,224,178,0.45);
-    transform: rotateX(7deg);
-  }
-  canvas {
-    width: 100%; height: 100%; display: block; border-radius: 16px;
-    background: #fff; box-shadow: inset 0 0 10px rgba(0,0,0,0.35);
-  }
-
-  .controls {
-    width: 100%; max-width: 440px; padding: 10px 14px 18px;
-    display: flex; flex-direction: column; align-items: center; gap: 10px;
-  }
-  .status-msg {
-    font-size: 13px; font-weight: 700; color: #fff8e1; text-align: center;
-    background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.16);
-    padding: 8px 14px; border-radius: 22px; width: 100%;
-    box-shadow: 0 4px 14px rgba(0,0,0,0.28);
-  }
-  .dice-row { display: flex; align-items: center; justify-content: center; gap: 18px; width: 100%; min-height: 68px; }
-
-  /* Real 3D Cube Dice */
-  .cube-scene { width: 64px; height: 64px; perspective: 420px; cursor: pointer; }
-  .cube {
-    width: 100%; height: 100%; position: relative; transform-style: preserve-3d;
-    transition: transform 0.55s cubic-bezier(0.2, 0.9, 0.3, 1.15);
-  }
-  .cube.rolling { animation: tumble3d 0.45s infinite linear; }
-  @keyframes tumble3d {
-    0%   { transform: rotateX(0deg) rotateY(0deg) rotateZ(0deg) scale(1.1); }
-    50%  { transform: rotateX(220deg) rotateY(160deg) rotateZ(90deg) scale(1.18); }
-    100% { transform: rotateX(360deg) rotateY(360deg) rotateZ(180deg) scale(1.1); }
-  }
-  .face {
-    position: absolute; width: 64px; height: 64px; border-radius: 15px;
-    background: radial-gradient(circle at 30% 30%, #ffffff, #e6eaf0);
-    border: 2px solid #cfd8dc;
-    box-shadow: inset 0 0 8px rgba(0,0,0,0.15);
-    display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(3, 1fr);
-    padding: 8px; gap: 3px;
-  }
-  .pip { width: 11px; height: 11px; border-radius: 50%; background: #1e272e; align-self: center; justify-self: center; box-shadow: inset 0 1px 2px rgba(0,0,0,0.6); }
-  .pip.red { background: #e53935; width: 13px; height: 13px; }
-  .f1 { transform: rotateY(0deg) translateZ(32px); }
-  .f6 { transform: rotateY(180deg) translateZ(32px); }
-  .f2 { transform: rotateY(90deg) translateZ(32px); }
-  .f5 { transform: rotateY(-90deg) translateZ(32px); }
-  .f3 { transform: rotateX(90deg) translateZ(32px); }
-  .f4 { transform: rotateX(-90deg) translateZ(32px); }
-
-  .btn {
-    border: none; border-radius: 18px; padding: 13px 22px; font-size: 14px; font-weight: 800;
-    cursor: pointer; color: #fff; box-shadow: 0 7px 16px rgba(0,0,0,0.42); transition: transform 0.15s;
-  }
-  .btn:active { transform: scale(0.95); }
-  .btn-join { background: linear-gradient(135deg, #00b894, #00cec9); }
-  .btn-start { background: linear-gradient(135deg, #ffeaa7, #fdcb6e, #e17055); color: #1e272e; }
-  .btn-roll { background: linear-gradient(135deg, #6c5ce7, #8e44ad); flex: 1; max-width: 220px; letter-spacing: 0.4px; }
-</style>
-</head>
-<body>
-  <div class="header">
-    <div class="title">👑 MISHRA 3D LUDO KING</div>
-    <div class="header-right">
-      <div class="room-badge" id="roomLabel">Room: ...</div>
-      <button class="sound-btn" id="soundBtn" onclick="toggleSound()">🔊</button>
-    </div>
-  </div>
-
-  <div class="players-bar" id="playersBar"></div>
-
-  <div class="board-stage">
-    <div class="board-wrap">
-      <canvas id="ludoCanvas" width="660" height="660"></canvas>
-    </div>
-  </div>
-
-  <div class="controls">
-    <div class="status-msg" id="statusMsg">Loading 3D Ludo Arena...</div>
-    <div class="dice-row" id="actionRow"></div>
-  </div>
-
-<script>
-const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
-
-const params = new URLSearchParams(window.location.search);
-let roomId = params.get('room') || (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || 'default';
-if (String(roomId).startsWith('ch_')) {
-  window.location.replace('/chess3d?room=' + encodeURIComponent(roomId));
-}
-document.getElementById('roomLabel').innerText = 'Room #' + roomId;
-
-// Persistent unique ID per device/session even if Telegram initDataUnsafe is unavailable
-function resolveCurrentUser() {
-  if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
-    return {
-      id: String(tg.initDataUnsafe.user.id),
-      name: tg.initDataUnsafe.user.first_name || 'Player'
-    };
-  }
-  let savedId = localStorage.getItem('mishra_ludo_uid');
-  let savedName = localStorage.getItem('mishra_ludo_uname');
-  if (!savedId) {
-    savedId = 'guest_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
-    savedName = 'Guest_' + Math.floor(100 + Math.random() * 900);
-    localStorage.setItem('mishra_ludo_uid', savedId);
-    localStorage.setItem('mishra_ludo_uname', savedName);
-  }
-  return { id: savedId, name: savedName };
-}
-const user = resolveCurrentUser();
-
-let soundOn = true;
-function toggleSound() {
-  soundOn = !soundOn;
-  document.getElementById('soundBtn').innerText = soundOn ? '🔊' : '🔇';
-}
-function playTone(freq, dur, type='sine') {
-  if (!soundOn) return;
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type; osc.frequency.value = freq;
-    gain.gain.setValueAtTime(0.11, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
-    osc.connect(gain); gain.connect(ctx.destination);
-    osc.start(); osc.stop(ctx.currentTime + dur);
-  } catch (e) {}
-}
-
-const COLORS = [
-  { key: 'R', name: 'Red', hex: '#ff3b5c', mid: '#ff758f', dark: '#9e0022', light: '#ffe0e6', start: 0 },
-  { key: 'G', name: 'Green', hex: '#2ec4b6', mid: '#72efdd', dark: '#0b6e65', light: '#d8f8f5', start: 13 },
-  { key: 'Y', name: 'Yellow', hex: '#ffbe0b', mid: '#ffe169', dark: '#b37400', light: '#fff6d6', start: 26 },
-  { key: 'B', name: 'Blue', hex: '#3a86ff', mid: '#80b3ff', dark: '#0a47a9', light: '#dceaff', start: 39 }
-];
-
-const TRACK = [
-  [6,1],[6,2],[6,3],[6,4],[6,5],[5,6],[4,6],[3,6],[2,6],[1,6],[0,6],[0,7],[0,8],
-  [1,8],[2,8],[3,8],[4,8],[5,8],[6,9],[6,10],[6,11],[6,12],[6,13],[6,14],[7,14],[8,14],
-  [8,13],[8,12],[8,11],[8,10],[8,9],[9,8],[10,8],[11,8],[12,8],[13,8],[14,8],[14,7],[14,6],
-  [13,6],[12,6],[11,6],[10,6],[9,6],[8,5],[8,4],[8,3],[8,2],[8,1],[8,0],[7,0],[6,0]
-];
-
-const HOME_PATHS = {
-  R: [[7,1],[7,2],[7,3],[7,4],[7,5]],
-  G: [[1,7],[2,7],[3,7],[4,7],[5,7]],
-  Y: [[7,13],[7,12],[7,11],[7,10],[7,9]],
-  B: [[13,7],[12,7],[11,7],[10,7],[9,7]]
-};
-
-const YARDS = {
-  R: [[1.6,1.6],[1.6,4.4],[4.4,1.6],[4.4,4.4]],
-  G: [[1.6,10.6],[1.6,13.4],[4.4,10.6],[4.4,13.4]],
-  Y: [[10.6,10.6],[10.6,13.4],[13.4,10.6],[13.4,13.4]],
-  B: [[10.6,1.6],[10.6,4.4],[13.4,1.6],[13.4,4.4]]
-};
-
-const SAFES = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
-const CUBE_ROT = {
-  1: 'rotateX(0deg) rotateY(0deg)',
-  6: 'rotateX(0deg) rotateY(180deg)',
-  2: 'rotateX(0deg) rotateY(-90deg)',
-  5: 'rotateX(0deg) rotateY(90deg)',
-  3: 'rotateX(-90deg) rotateY(0deg)',
-  4: 'rotateX(90deg) rotateY(0deg)'
-};
-
-let state = null;
-let animPositions = {};
-let rollingAnim = false;
-let actionBusy = false;
-let clickableTokens = [];
-let pulsePhase = 0;
-let lastUiSignature = '';
-
-const canvas = document.getElementById('ludoCanvas');
-const ctx = canvas.getContext('2d');
-
-function getCoordsForPos(pIdx, tIdx, pos) {
-  const cell = 44;
-  const col = COLORS[pIdx];
-  if (pos === -1) {
-    const [yr, yc] = YARDS[col.key][tIdx];
-    return { x: yc * cell, y: yr * cell };
-  } else if (pos >= 0 && pos <= 50) {
-    const gIdx = (col.start + pos) % 52;
-    const [tr, tc] = TRACK[gIdx];
-    return { x: tc * cell + cell / 2, y: tr * cell + cell / 2 };
-  } else if (pos >= 51 && pos <= 55) {
-    const [hr, hc] = HOME_PATHS[col.key][pos - 51];
-    return { x: hc * cell + cell / 2, y: hr * cell + cell / 2 };
-  }
-  return { x: 330 + (pIdx - 1.5) * 16, y: 330 };
-}
-
-function drawStar(cx, cy, rOut, rIn, fill, stroke) {
-  ctx.beginPath();
-  for (let i = 0; i < 10; i++) {
-    const ang = (-90 + i * 36) * Math.PI / 180;
-    const rad = i % 2 === 0 ? rOut : rIn;
-    const x = cx + rad * Math.cos(ang);
-    const y = cy + rad * Math.sin(ang);
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
-  ctx.fillStyle = fill; ctx.fill();
-  ctx.strokeStyle = stroke; ctx.lineWidth = 1.5; ctx.stroke();
-}
-
-function drawCute3DPawn(x, y, rad, col, num, isMovable) {
-  const bounce = isMovable ? Math.sin(pulsePhase) * 4 : 0;
-  const py = y - bounce;
-
-  if (isMovable) {
-    const glowR = rad + 9 + Math.sin(pulsePhase) * 3;
-    ctx.beginPath(); ctx.arc(x, y, glowR, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255, 215, 0, 0.42)'; ctx.fill();
-    ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 3; ctx.stroke();
-  }
-
-  // Soft ground shadow
-  ctx.beginPath(); ctx.ellipse(x + 2, y + rad * 0.72, rad * 0.95, rad * 0.42, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(0,0,0,0.38)'; ctx.fill();
-
-  // 3D Pawn Skirt/Base
-  ctx.beginPath(); ctx.arc(x, py + 3, rad, 0, Math.PI * 2);
-  ctx.fillStyle = col.dark; ctx.fill();
-
-  // 3D Glossy Body
-  const grad = ctx.createRadialGradient(x - rad * 0.35, py - rad * 0.4, 2, x, py, rad);
-  grad.addColorStop(0, '#ffffff');
-  grad.addColorStop(0.28, col.mid);
-  grad.addColorStop(0.78, col.hex);
-  grad.addColorStop(1, col.dark);
-
-  ctx.beginPath(); ctx.arc(x, py, rad * 0.94, 0, Math.PI * 2);
-  ctx.fillStyle = grad; ctx.fill();
-  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.2; ctx.stroke();
-
-  // Cute glossy eye/shine highlight
-  ctx.beginPath(); ctx.ellipse(x - rad * 0.32, py - rad * 0.35, rad * 0.22, rad * 0.12, -0.6, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.fill();
-
-  // Token Number
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 13px sans-serif';
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(String(num), x, py + 2);
-}
-
-function drawBoard() {
-  const cell = 44;
-  ctx.clearRect(0, 0, 660, 660);
-
-  for (let r = 0; r < 15; r++) {
-    for (let c = 0; c < 15; c++) {
-      ctx.fillStyle = (r + c) % 2 === 0 ? '#ffffff' : '#f4f7fb';
-      ctx.fillRect(c * cell, r * cell, cell, cell);
-      ctx.strokeStyle = '#d5dee8';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(c * cell, r * cell, cell, cell);
-    }
-  }
-
-  const houses = [
-    { r: 0, c: 0, col: COLORS[0] },
-    { r: 0, c: 9, col: COLORS[1] },
-    { r: 9, c: 9, col: COLORS[2] },
-    { r: 9, c: 0, col: COLORS[3] }
-  ];
-  houses.forEach(h => {
-    const x = h.c * cell, y = h.r * cell, w = 6 * cell;
-    const g = ctx.createLinearGradient(x, y, x + w, y + w);
-    g.addColorStop(0, h.col.mid); g.addColorStop(1, h.col.hex);
-    ctx.fillStyle = g;
-    ctx.fillRect(x, y, w, w);
-    ctx.strokeStyle = '#263238'; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, w);
-
-    ctx.fillStyle = h.col.dark;
-    ctx.beginPath(); ctx.roundRect(x + 30, y + 33, w - 56, w - 56, 26); ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath(); ctx.roundRect(x + 28, y + 28, w - 56, w - 56, 26); ctx.fill();
-
-    YARDS[h.col.key].forEach(([yr, yc]) => {
-      const scx = yc * cell, scy = yr * cell;
-      ctx.beginPath(); ctx.arc(scx, scy, 20, 0, Math.PI * 2);
-      ctx.fillStyle = h.col.light; ctx.fill();
-      ctx.strokeStyle = h.col.hex; ctx.lineWidth = 3.5; ctx.stroke();
-    });
-  });
-
-  COLORS.forEach(col => {
-    const [sr, sc] = TRACK[col.start];
-    ctx.fillStyle = col.hex;
-    ctx.fillRect(sc * cell, sr * cell, cell, cell);
-    HOME_PATHS[col.key].forEach(([hr, hc]) => {
-      ctx.fillStyle = col.hex;
-      ctx.fillRect(hc * cell, hr * cell, cell, cell);
-      ctx.strokeStyle = '#eceff1'; ctx.lineWidth = 1; ctx.strokeRect(hc * cell, hr * cell, cell, cell);
-    });
-  });
-
-  SAFES.forEach(idx => {
-    const [sr, sc] = TRACK[idx];
-    const cx = sc * cell + cell / 2, cy = sr * cell + cell / 2;
-    const isStart = COLORS.some(c => c.start === idx);
-    drawStar(cx, cy, 14, 6.5, isStart ? '#ffffff' : '#cfd8dc', isStart ? '#37474f' : '#78909c');
-  });
-
-  const cx0 = 6 * cell, cy0 = 6 * cell, cx1 = 9 * cell, cy1 = 9 * cell, mx = 330, my = 330;
-  const tris = [
-    { pts: [[cx0,cy0],[cx0,cy1],[mx,my]], fill: COLORS[0].hex },
-    { pts: [[cx0,cy0],[cx1,cy0],[mx,my]], fill: COLORS[1].hex },
-    { pts: [[cx1,cy0],[cx1,cy1],[mx,my]], fill: COLORS[2].hex },
-    { pts: [[cx0,cy1],[cx1,cy1],[mx,my]], fill: COLORS[3].hex }
-  ];
-  tris.forEach(t => {
-    ctx.beginPath(); ctx.moveTo(t.pts[0][0], t.pts[0][1]);
-    ctx.lineTo(t.pts[1][0], t.pts[1][1]); ctx.lineTo(t.pts[2][0], t.pts[2][1]);
-    ctx.closePath(); ctx.fillStyle = t.fill; ctx.fill();
-    ctx.strokeStyle = '#263238'; ctx.lineWidth = 1.5; ctx.stroke();
-  });
-  ctx.beginPath(); ctx.arc(mx, my, 19, 0, Math.PI * 2);
-  ctx.fillStyle = '#ffd54f'; ctx.fill(); ctx.strokeStyle = '#5d4037'; ctx.lineWidth = 2; ctx.stroke();
-
-  if (!state) return;
-
-  clickableTokens = [];
-  const curPlayer = state.players[state.turn_idx];
-  const isMyTurn = state.started && !state.over && curPlayer && String(curPlayer.uid) === String(user.id);
-
-  const renderList = [];
-  state.players.forEach((p, pIdx) => {
-    const col = COLORS[pIdx];
-    p.tokens.forEach((pos, tIdx) => {
-      const idKey = `${pIdx}_${tIdx}`;
-      const target = getCoordsForPos(pIdx, tIdx, pos);
-      if (!animPositions[idKey]) {
-        animPositions[idKey] = { x: target.x, y: target.y };
-      } else {
-        animPositions[idKey].x += (target.x - animPositions[idKey].x) * 0.28;
-        animPositions[idKey].y += (target.y - animPositions[idKey].y) * 0.28;
-      }
-
-      const canMove = isMyTurn && state.awaiting_move && String(p.uid) === String(curPlayer.uid) &&
-                      ((pos === -1 && state.dice === 6) || (pos >= 0 && pos < 56 && pos + state.dice <= 56));
-
-      renderList.push({
-        pIdx, tIdx, col, pos,
-        x: animPositions[idKey].x,
-        y: animPositions[idKey].y,
-        canMove
-      });
-    });
-  });
-
-  for (let i = 0; i < renderList.length; i++) {
-    let sameCount = 0;
-    for (let j = 0; j < i; j++) {
-      if (Math.hypot(renderList[i].x - renderList[j].x, renderList[i].y - renderList[j].y) < 10) {
-        sameCount++;
-      }
-    }
-    const offs = [[0,0],[-8,-7],[8,-7],[-8,7],[8,7]];
-    const [ox, oy] = offs[sameCount % offs.length];
-    const item = renderList[i];
-    const fx = item.x + ox, fy = item.y + oy;
-    const rad = sameCount > 0 ? 12 : 16;
-
-    if (item.canMove) {
-      clickableTokens.push({ x: fx, y: fy, rad: 26, tIdx: item.tIdx });
-    }
-    drawCute3DPawn(fx, fy, rad, item.col, item.tIdx + 1, item.canMove);
-  }
-}
-
-function animLoop() {
-  pulsePhase += 0.12;
-  drawBoard();
-  requestAnimationFrame(animLoop);
-}
-requestAnimationFrame(animLoop);
-
-canvas.addEventListener('click', (e) => {
-  if (!clickableTokens.length || actionBusy) return;
-  const rect = canvas.getBoundingClientRect();
-  const scaleX = canvas.width / rect.width;
-  const scaleY = canvas.height / rect.height;
-  const cx = (e.clientX - rect.left) * scaleX;
-  const cy = (e.clientY - rect.top) * scaleY;
-
-  for (const tok of clickableTokens) {
-    if (Math.hypot(cx - tok.x, cy - tok.y) <= tok.rad) {
-      playTone(580, 0.14, 'triangle');
-      sendAction('mv', tok.tIdx);
-      break;
-    }
-  }
-});
-
-function build3DCubeHTML(diceVal, isRolling) {
-  const rot = CUBE_ROT[diceVal || 1] || CUBE_ROT[1];
-  return `
-    <div class="cube ${isRolling ? 'rolling' : ''}" style="transform:${rot}">
-      <div class="face f1"><div></div><div></div><div></div><div></div><div class="pip red"></div><div></div><div></div><div></div><div></div></div>
-      <div class="face f2"><div class="pip"></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div class="pip"></div></div>
-      <div class="face f3"><div class="pip"></div><div></div><div></div><div></div><div class="pip"></div><div></div><div></div><div></div><div class="pip"></div></div>
-      <div class="face f4"><div class="pip"></div><div></div><div class="pip"></div><div></div><div></div><div></div><div class="pip"></div><div></div><div class="pip"></div></div>
-      <div class="face f5"><div class="pip"></div><div></div><div class="pip"></div><div></div><div class="pip"></div><div></div><div class="pip"></div><div></div><div class="pip"></div></div>
-      <div class="face f6"><div class="pip"></div><div></div><div class="pip"></div><div class="pip"></div><div></div><div class="pip"></div><div class="pip"></div><div></div><div class="pip"></div></div>
-    </div>
-  `;
-}
-
-function triggerRoll() {
-  if (rollingAnim || actionBusy) return;
-  rollingAnim = true;
-  lastUiSignature = '';
-  renderUI();
-  playTone(420, 0.1, 'square');
-  setTimeout(() => {
-    rollingAnim = false;
-    sendAction('roll');
-  }, 420);
-}
-
-function renderUI() {
-  if (!state) return;
-  const sig = JSON.stringify({
-    s: state.started, o: state.over, t: state.turn_idx, d: state.dice,
-    am: state.awaiting_move, log: state.last_log, r: rollingAnim, b: actionBusy,
-    p: state.players.map(x => [x.uid, x.name, x.tokens])
-  });
-  if (sig === lastUiSignature) return;
-  lastUiSignature = sig;
-
-  const bar = document.getElementById('playersBar');
-  bar.innerHTML = '';
-  state.players.forEach((p, idx) => {
-    const col = COLORS[idx];
-    const done = p.tokens.filter(t => t === 56).length;
-    const isTurn = state.started && !state.over && idx === state.turn_idx;
-    const isMe = String(p.uid) === String(user.id);
-    const card = document.createElement('div');
-    card.className = 'p-card' + (isTurn ? ' active' : '');
-    card.innerHTML = `
-      <div class="p-info">
-        <div class="pawn-badge" style="background:radial-gradient(circle at 30% 30%, #fff, ${col.hex}, ${col.dark})"></div>
-        <div>
-          <div class="p-name">${p.name} ${isMe ? '(You)' : ''}</div>
-          ${isTurn ? '<div class="p-tag">🎯 TURN</div>' : ''}
-        </div>
-      </div>
-      <div class="p-score">🏠 ${done}/4</div>
-    `;
-    bar.appendChild(card);
-  });
-
-  const statusEl = document.getElementById('statusMsg');
-  const actionRow = document.getElementById('actionRow');
-  actionRow.innerHTML = '';
-
-  const alreadyJoined = state.players.some(p => String(p.uid) === String(user.id));
-
-  if (!state.started) {
-    statusEl.innerText = state.last_log || '2 se 4 players join karein!';
-    if (!alreadyJoined && state.players.length < 4) {
-      const btnJ = document.createElement('button');
-      btnJ.className = 'btn btn-join';
-      btnJ.innerText = '➕ Join 3D Ludo';
-      btnJ.onclick = () => { playTone(520, 0.12); sendAction('join'); };
-      actionRow.appendChild(btnJ);
-    }
-    if (alreadyJoined && state.players.length >= 2) {
-      const btnS = document.createElement('button');
-      btnS.className = 'btn btn-start';
-      btnS.innerText = `🚀 Start Match (${state.players.length}P)`;
-      btnS.onclick = () => { playTone(660, 0.18); sendAction('start'); };
-      actionRow.appendChild(btnS);
-    }
-  } else if (state.over) {
-    statusEl.innerText = `🏆 CHAMPION: ${state.winner_name} (+100 Coins)!`;
-    const btnR = document.createElement('button');
-    btnR.className = 'btn btn-join';
-    btnR.innerText = '🔄 Play New 3D Match';
-    btnR.onclick = () => sendAction('rematch');
-    actionRow.appendChild(btnR);
-  } else {
-    const cur = state.players[state.turn_idx];
-    const isMine = cur && String(cur.uid) === String(user.id);
-    if (state.awaiting_move) {
-      statusEl.innerText = isMine
-        ? `🎲 Dice ${state.dice} aaya! Chamakti hui 3D goti par tap karein!`
-        : `⏳ ${cur.name} ne 🎲 ${state.dice} roll kiya — goti chal rahe hain...`;
-    } else {
-      statusEl.innerText = isMine
-        ? `👉 Aapki baari hai! 3D Cube Dice par tap karein!`
-        : `⏳ Abhi ${cur.name} ki baari hai...`;
-    }
-
-    const cubeScene = document.createElement('div');
-    cubeScene.className = 'cube-scene';
-    cubeScene.innerHTML = build3DCubeHTML(state.dice || 1, rollingAnim);
-    if (isMine && !state.awaiting_move && !actionBusy) {
-      cubeScene.onclick = triggerRoll;
-    }
-    actionRow.appendChild(cubeScene);
-
-    if (isMine && !state.awaiting_move && !actionBusy) {
-      const btnRoll = document.createElement('button');
-      btnRoll.className = 'btn btn-roll';
-      btnRoll.innerText = '🎲 Roll 3D Dice';
-      btnRoll.onclick = triggerRoll;
-      actionRow.appendChild(btnRoll);
-    }
-  }
-}
-
-async function fetchState() {
-  if (rollingAnim || actionBusy) return;
-  try {
-    const res = await fetch(`/api/ludo3d?room=${encodeURIComponent(roomId)}`);
-    if (res.ok && !rollingAnim && !actionBusy) {
-      state = await res.json();
-      renderUI();
-    }
-  } catch (e) {}
-}
-
-async function sendAction(action, tokenIdx = -1) {
-  if (actionBusy) return;
-  actionBusy = true;
-  lastUiSignature = '';
-  renderUI();
-  try {
-    const res = await fetch('/api/ludo3d', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        room: roomId,
-        action: action,
-        uid: String(user.id),
-        name: user.name || 'Player',
-        token: tokenIdx
-      })
-    });
-    if (res.ok) {
-      state = await res.json();
-    }
-  } catch (e) {}
-  actionBusy = false;
-  lastUiSignature = '';
-  renderUI();
-}
-
-fetchState();
-setInterval(fetchState, 1200);
-</script>
-</body>
-</html>'''
-
-def get_or_create_3d_room(room_id):
-    with LUDO3D_LOCK:
-        now = time.time()
-        for k in list(LUDO3D_ROOMS.keys()):
-            if now - LUDO3D_ROOMS[k].get('ts', 0) > 7200:
-                LUDO3D_ROOMS.pop(k, None)
-        if room_id not in LUDO3D_ROOMS:
-            LUDO3D_ROOMS[room_id] = {
-                'room': room_id,
-                'players': [],
-                'started': False,
-                'over': False,
-                'winner_name': '',
-                'turn_idx': 0,
-                'dice': 0,
-                'awaiting_move': False,
-                'six_streak': 0,
-                'last_log': 'Table ready! Join karein.',
-                'ts': now
-            }
-        return LUDO3D_ROOMS[room_id]
-
-def handle_3d_ludo_post(data):
-    room_id = str(data.get('room', 'default'))[:24]
-    action = str(data.get('action', ''))
-    uid = str(data.get('uid', '')).strip()
-    uname = str(data.get('name', 'Player'))[:24]
-    tidx = int(data.get('token', -1))
-
-    room = get_or_create_3d_room(room_id)
-    if not uid:
-        return room
-
-    with LUDO3D_LOCK:
-        room['ts'] = time.time()
-        if action == 'rematch':
-            room['players'] = [{'uid': uid, 'name': uname, 'tokens': [-1, -1, -1, -1]}]
-            room['started'] = False
-            room['over'] = False
-            room['winner_name'] = ''
-            room['turn_idx'] = 0
-            room['dice'] = 0
-            room['awaiting_move'] = False
-            room['six_streak'] = 0
-            room['last_log'] = f"{uname} ne naya 3D table banaya!"
-            return room
-
-        if room['over']:
-            return room
-
-        if action == 'join':
-            if not room['started'] and len(room['players']) < 4 and not any(str(p['uid']) == uid for p in room['players']):
-                room['players'].append({'uid': uid, 'name': uname, 'tokens': [-1, -1, -1, -1]})
-                room['last_log'] = f"{uname} ne 3D Ludo join kiya!"
-            return room
-
-        if action == 'start':
-            if not room['started'] and len(room['players']) >= 2 and any(str(p['uid']) == uid for p in room['players']):
-                room['started'] = True
-                room['turn_idx'] = 0
-                room['awaiting_move'] = False
-                room['six_streak'] = 0
-                room['last_log'] = f"Match shuru! {room['players'][0]['name']} ki baari."
-            return room
-
-        if not room['started'] or not room['players']:
-            return room
-
-        num_p = len(room['players'])
-        room['turn_idx'] = room['turn_idx'] % num_p
-        cur = room['players'][room['turn_idx']]
-
-        # Strict turn enforcement: ONLY the current turn's player can roll or move!
-        if str(cur['uid']) != uid:
-            return room
-
-        if action == 'roll':
-            if room['awaiting_move']:
-                return room
-            dval = random.randint(1, 6)
-            room['dice'] = dval
-            room['six_streak'] = (room['six_streak'] + 1) if dval == 6 else 0
-
-            # Three consecutive 6s -> forfeit turn immediately to next player
-            if room['six_streak'] >= 3:
-                room['six_streak'] = 0
-                room['awaiting_move'] = False
-                room['turn_idx'] = (room['turn_idx'] + 1) % num_p
-                nxt_name = room['players'][room['turn_idx']]['name']
-                room['last_log'] = f"{cur['name']} ke lagatar 3 sixes aaye — turn skip! Ab {nxt_name} ki baari."
-                return room
-
-            valid = [i for i, pos in enumerate(cur['tokens']) if (pos == -1 and dval == 6) or (0 <= pos < 56 and pos + dval <= 56)]
-            if not valid:
-                # No valid token can move -> pass turn strictly to next player
-                room['six_streak'] = 0
-                room['awaiting_move'] = False
-                room['turn_idx'] = (room['turn_idx'] + 1) % num_p
-                nxt_name = room['players'][room['turn_idx']]['name']
-                room['last_log'] = f"{cur['name']} ne {dval} roll kiya (koi chal nahi). Ab {nxt_name} ki baari!"
-                return room
-
-            # Auto-move if only 1 unique move is possible (e.g. all tokens in yard and rolled 6, or only 1 token open)
-            unique_positions = {cur['tokens'][i] for i in valid}
-            if len(valid) == 1 or len(unique_positions) == 1:
-                tidx = valid[0]
-                action = 'mv'
-                room['awaiting_move'] = True
-            else:
-                room['awaiting_move'] = True
-                room['last_log'] = f"{cur['name']} ne {dval} roll kiya! Goti chunein."
-                return room
-
-        if action == 'mv' and room['awaiting_move'] and 0 <= tidx < 4:
-            dval = room['dice']
-            pos = cur['tokens'][tidx]
-            if not ((pos == -1 and dval == 6) or (0 <= pos < 56 and pos + dval <= 56)):
-                return room
-
-            new_pos = 0 if pos == -1 else pos + dval
-            cur['tokens'][tidx] = new_pos
-            room['awaiting_move'] = False
-            bonus = (dval == 6)
-            cut_txt = ''
-
-            if 0 <= new_pos <= 50:
-                my_start = LUDO3D_COLORS[room['turn_idx']]['start']
-                g_idx = (my_start + new_pos) % 52
-                if g_idx not in LUDO_SAFE_INDICES:
-                    for o_idx, opp in enumerate(room['players']):
-                        if str(opp['uid']) == uid:
-                            continue
-                        opp_start = LUDO3D_COLORS[o_idx]['start']
-                        for ot_i, o_pos in enumerate(opp['tokens']):
-                            if 0 <= o_pos <= 50 and ((opp_start + o_pos) % 52) == g_idx:
-                                opp['tokens'][ot_i] = -1
-                                bonus = True
-                                cut_txt = f" 💥 {opp['name']} ki goti kaat di!"
-
-            if new_pos == 56:
-                bonus = True
-                cut_txt += " 🏠 Goti Home!"
-
-            if all(t == 56 for t in cur['tokens']):
-                room['over'] = True
-                room['winner_name'] = cur['name']
-                room['last_log'] = f"🏆 {cur['name']} Ludo jeet gaye!"
-                if uid.isdigit():
-                    with DB_LOCK, connect() as c:
-                        c.execute('INSERT OR IGNORE INTO wallet(user_id,coins,last_daily) VALUES(?,0,?)', (int(uid), ''))
-                        c.execute('UPDATE wallet SET coins=coins+100 WHERE user_id=?', (int(uid),))
-                return room
-
-            if bonus:
-                # Extra turn ONLY on rolling 6, cutting opponent, or reaching Home
-                room['last_log'] = f"{cur['name']} ({dval}): Goti {tidx+1} chali.{cut_txt} Bonus turn!"
-            else:
-                room['six_streak'] = 0
-                room['turn_idx'] = (room['turn_idx'] + 1) % num_p
-                nxt_name = room['players'][room['turn_idx']]['name']
-                room['last_log'] = f"{cur['name']} ({dval}): Goti {tidx+1} chali.{cut_txt} Ab {nxt_name} ki baari!"
-            return room
-
-    return room
-
-# ---------------- ROYAL 3D CHESS MINI APP HOST (/chess3d & /api/chess3d) ----------------
-CHESS3D_ROOMS = {}
-CHESS3D_LOCK = threading.Lock()
-
-CHESS3D_HTML = r'''<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Mishra Royal 3D Chess</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
-<style>
-  * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
-  body {
-    margin: 0; padding: 0;
-    background: radial-gradient(circle at 50% 10%, #243447 0%, #101722 65%, #070a10 100%);
-    color: #fff; font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    display: flex; flex-direction: column; align-items: center; min-height: 100vh; overflow-x: hidden;
-  }
-  .header {
-    width: 100%; max-width: 440px; padding: 10px 14px;
-    display: flex; justify-content: space-between; align-items: center;
-    background: rgba(255,255,255,0.06); backdrop-filter: blur(10px);
-    border-bottom: 1px solid rgba(255,215,0,0.22);
-  }
-  .title { font-weight: 900; font-size: 16px; letter-spacing: 0.6px; color: #ffd54f; text-shadow: 0 2px 10px rgba(255,213,79,0.5); }
-  .header-right { display: flex; align-items: center; gap: 7px; }
-  .room-badge { font-size: 11px; background: rgba(43,58,103,0.95); padding: 4px 10px; border-radius: 14px; color: #90caf9; font-weight: 700; border: 1px solid rgba(144,202,249,0.3); }
-  .sound-btn { background: rgba(255,255,255,0.12); border: none; color: #fff; border-radius: 50%; width: 30px; height: 30px; font-size: 15px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
-
-  .players-bar {
-    width: 100%; max-width: 440px; display: grid; grid-template-columns: repeat(2, 1fr);
-    gap: 8px; padding: 8px 12px;
-  }
-  .p-card {
-    background: linear-gradient(145deg, rgba(255,255,255,0.10), rgba(255,255,255,0.04));
-    border-radius: 16px; padding: 8px 11px;
-    display: flex; align-items: center; justify-content: space-between;
-    border: 2px solid rgba(255,255,255,0.08); transition: all 0.28s ease;
-  }
-  .p-card.active {
-    border-color: #ffd54f; background: linear-gradient(145deg, rgba(255,213,79,0.28), rgba(255,152,0,0.12));
-    box-shadow: 0 0 20px rgba(255, 213, 79, 0.45); transform: translateY(-2px) scale(1.02);
-  }
-  .p-info { display: flex; align-items: center; gap: 8px; overflow: hidden; }
-  .piece-dot {
-    width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0; font-size: 14px;
-    display: flex; align-items: center; justify-content: center; font-weight: 900;
-    box-shadow: 0 3px 6px rgba(0,0,0,0.5);
-  }
-  .p-name { font-size: 12px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 115px; }
-  .p-tag { font-size: 10px; color: #ffd54f; font-weight: 800; }
-
-  .board-stage {
-    width: 94vw; max-width: 416px; aspect-ratio: 1 / 1;
-    margin: 4px auto; perspective: 1100px;
-  }
-  .board-wrap {
-    width: 100%; height: 100%; padding: 12px; border-radius: 26px;
-    background: linear-gradient(145deg, #6d3b1e, #361909);
-    box-shadow: 0 26px 50px rgba(0,0,0,0.82), 0 6px 0 #1f0d04, inset 0 2px 6px rgba(255,224,178,0.4);
-    transform: rotateX(9deg);
-  }
-  canvas {
-    width: 100%; height: 100%; display: block; border-radius: 14px;
-    box-shadow: inset 0 0 12px rgba(0,0,0,0.45);
-  }
-
-  .controls {
-    width: 100%; max-width: 440px; padding: 10px 14px 18px;
-    display: flex; flex-direction: column; align-items: center; gap: 10px;
-  }
-  .status-msg {
-    font-size: 13px; font-weight: 700; color: #fff8e1; text-align: center;
-    background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.16);
-    padding: 8px 14px; border-radius: 22px; width: 100%;
-    box-shadow: 0 4px 14px rgba(0,0,0,0.28);
-  }
-  .btn-row { display: flex; align-items: center; justify-content: center; gap: 12px; width: 100%; flex-wrap: wrap; }
-  .btn {
-    border: none; border-radius: 18px; padding: 12px 20px; font-size: 14px; font-weight: 800;
-    cursor: pointer; color: #fff; box-shadow: 0 7px 16px rgba(0,0,0,0.42); transition: transform 0.15s;
-  }
-  .btn:active { transform: scale(0.95); }
-  .btn-join { background: linear-gradient(135deg, #00b894, #00cec9); }
-  .btn-ai { background: linear-gradient(135deg, #fdcb6e, #e17055); color: #1e272e; }
-  .btn-flip { background: linear-gradient(135deg, #6c5ce7, #8e44ad); }
-</style>
-</head>
-<body>
-  <div class="header">
-    <div class="title">♟️ MISHRA ROYAL 3D CHESS</div>
-    <div class="header-right">
-      <div class="room-badge" id="roomLabel">Room: ...</div>
-      <button class="sound-btn" id="soundBtn" onclick="toggleSound()">🔊</button>
-    </div>
-  </div>
-
-  <div class="players-bar" id="playersBar"></div>
-
-  <div class="board-stage">
-    <div class="board-wrap">
-      <canvas id="chessCanvas" width="640" height="640"></canvas>
-    </div>
-  </div>
-
-  <div class="controls">
-    <div class="status-msg" id="statusMsg">Loading 3D Chess Arena...</div>
-    <div class="btn-row" id="actionRow"></div>
-  </div>
-
-<script>
-const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
-
-const params = new URLSearchParams(window.location.search);
-let roomId = params.get('room') || (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || 'default';
-document.getElementById('roomLabel').innerText = 'Room #' + roomId;
-
-function resolveCurrentUser() {
-  if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id) {
-    return { id: String(tg.initDataUnsafe.user.id), name: tg.initDataUnsafe.user.first_name || 'Player' };
-  }
-  let savedId = localStorage.getItem('mishra_chess_uid');
-  let savedName = localStorage.getItem('mishra_chess_uname');
-  if (!savedId) {
-    savedId = 'guest_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
-    savedName = 'Guest_' + Math.floor(100 + Math.random() * 900);
-    localStorage.setItem('mishra_chess_uid', savedId);
-    localStorage.setItem('mishra_chess_uname', savedName);
-  }
-  return { id: savedId, name: savedName };
-}
-const user = resolveCurrentUser();
-
-let soundOn = true;
-function toggleSound() {
-  soundOn = !soundOn;
-  document.getElementById('soundBtn').innerText = soundOn ? '🔊' : '🔇';
-}
-function playTone(freq, dur, type='sine') {
-  if (!soundOn) return;
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type; osc.frequency.value = freq;
-    gain.gain.setValueAtTime(0.11, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
-    osc.connect(gain); gain.connect(ctx.destination);
-    osc.start(); osc.stop(ctx.currentTime + dur);
-  } catch (e) {}
-}
-
-const PIECE_GLYPHS = {
-  wK: '♔', wQ: '♕', wR: '♖', wB: '♗', wN: '♘', wP: '♙',
-  bK: '♚', bQ: '♛', bR: '♜', bB: '♝', bN: '♞', bP: '♟'
-};
-const PIECE_VALS = { p: 10, n: 30, b: 30, r: 50, q: 90, k: 900 };
-
-let state = null;
-let chess = new Chess();
-let selectedSq = null;
-let legalTargets = [];
-let flipped = false;
-let actionBusy = false;
-let pulsePhase = 0;
-
-const canvas = document.getElementById('chessCanvas');
-const ctx = canvas.getContext('2d');
-
-function sqToCoords(r, c) {
-  const dr = flipped ? (7 - r) : r;
-  const dc = flipped ? (7 - c) : c;
-  return { x: dc * 80, y: dr * 80 };
-}
-
-function coordsToSq(px, py) {
-  const dc = Math.floor(px / 80);
-  const dr = Math.floor(py / 80);
-  if (dc < 0 || dc > 7 || dr < 0 || dr > 7) return null;
-  const r = flipped ? (7 - dr) : dr;
-  const c = flipped ? (7 - dc) : dc;
-  const file = String.fromCharCode(97 + c);
-  const rank = 8 - r;
-  return file + rank;
-}
-
-function draw3DChessPiece(cx, cy, color, type, isSelected) {
-  const lift = isSelected ? 6 + Math.sin(pulsePhase) * 3 : 0;
-  const py = cy - lift;
-  const rad = 28;
-
-  // Ground shadow
-  ctx.beginPath(); ctx.ellipse(cx + 3, cy + 22, rad * 0.85, rad * 0.36, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fill();
-
-  // 3D Sculpted Pedestal Base
-  ctx.beginPath(); ctx.arc(cx, py + 4, rad, 0, Math.PI * 2);
-  ctx.fillStyle = color === 'w' ? '#b0bec5' : '#0d1117'; ctx.fill();
-
-  const grad = ctx.createRadialGradient(cx - 10, py - 12, 3, cx, py, rad);
-  if (color === 'w') {
-    grad.addColorStop(0, '#ffffff');
-    grad.addColorStop(0.55, '#f5f7fa');
-    grad.addColorStop(1, '#cfd8dc');
-  } else {
-    grad.addColorStop(0, '#607d8b');
-    grad.addColorStop(0.45, '#263238');
-    grad.addColorStop(1, '#0a0e14');
-  }
-  ctx.beginPath(); ctx.arc(cx, py, rad * 0.94, 0, Math.PI * 2);
-  ctx.fillStyle = grad; ctx.fill();
-  ctx.strokeStyle = color === 'w' ? '#ffffff' : '#90a4ae';
-  ctx.lineWidth = 2; ctx.stroke();
-
-  // Inner gold ring for King & Queen
-  if (type === 'k' || type === 'q') {
-    ctx.beginPath(); ctx.arc(cx, py, rad * 0.76, 0, Math.PI * 2);
-    ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 1.8; ctx.stroke();
-  }
-
-  const glyph = PIECE_GLYPHS[color + type.toUpperCase()] || '♟';
-  ctx.font = 'bold 34px serif';
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillStyle = color === 'w' ? '#1e272e' : '#ffffff';
-  ctx.fillText(glyph, cx, py + 2);
-}
-
-function drawBoard() {
-  ctx.clearRect(0, 0, 640, 640);
-  const board = chess.board();
-  const lastMv = state && state.last_move ? state.last_move : null;
-
-  for (let r = 0; r < 8; r++) {
-    for (let c = 0; c < 8; c++) {
-      const { x, y } = sqToCoords(r, c);
-      const isLight = (r + c) % 2 === 0;
-      const sqName = String.fromCharCode(97 + c) + (8 - r);
-
-      ctx.fillStyle = isLight ? '#f3e5ab' : '#8d5524';
-      ctx.fillRect(x, y, 80, 80);
-
-      // Subtle wood/marble bevel
-      ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.2)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(x + 0.5, y + 0.5, 79, 79);
-
-      if (lastMv && (lastMv.from === sqName || lastMv.to === sqName)) {
-        ctx.fillStyle = 'rgba(255, 235, 59, 0.38)';
-        ctx.fillRect(x, y, 80, 80);
-      }
-      if (selectedSq === sqName) {
-        ctx.fillStyle = 'rgba(0, 230, 118, 0.42)';
-        ctx.fillRect(x, y, 80, 80);
-      }
-
-      // Draw legal move indicator
-      if (legalTargets.includes(sqName)) {
-        const targetPiece = board[r][c];
-        if (targetPiece) {
-          ctx.beginPath(); ctx.arc(x + 40, y + 40, 34, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(255, 82, 82, 0.85)'; ctx.lineWidth = 5; ctx.stroke();
-        } else {
-          ctx.beginPath(); ctx.arc(x + 40, y + 40, 13, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(0, 230, 118, 0.75)'; ctx.fill();
-        }
-      }
-
-      const piece = board[r][c];
-      if (piece) {
-        draw3DChessPiece(x + 40, y + 40, piece.color, piece.type, selectedSq === sqName);
-      }
-    }
-  }
-}
-
-function animLoop() {
-  pulsePhase += 0.12;
-  drawBoard();
-  requestAnimationFrame(animLoop);
-}
-requestAnimationFrame(animLoop);
-
-function myColor() {
-  if (!state) return null;
-  if (state.white && String(state.white.uid) === String(user.id)) return 'w';
-  if (state.black && String(state.black.uid) === String(user.id)) return 'b';
-  return null;
-}
-
-function computeBotMove() {
-  const moves = chess.moves({ verbose: true });
-  if (!moves.length) return null;
-  let best = moves[0];
-  let bestScore = -9999;
-  for (const mv of moves) {
-    let score = Math.random() * 4;
-    if (mv.captured) score += (PIECE_VALS[mv.captured] || 10) * 10;
-    if (mv.promotion) score += 80;
-    chess.move(mv);
-    if (chess.in_checkmate()) score += 9999;
-    else if (chess.in_check()) score += 15;
-    chess.undo();
-    if (score > bestScore) { bestScore = score; best = mv; }
-  }
-  return best;
-}
-
-canvas.addEventListener('click', (e) => {
-  if (!state || !state.started || state.over || actionBusy) return;
-  const mine = myColor();
-  if (!mine || chess.turn() !== mine) return;
-
-  const rect = canvas.getBoundingClientRect();
-  const px = (e.clientX - rect.left) * (640 / rect.width);
-  const py = (e.clientY - rect.top) * (640 / rect.height);
-  const sq = coordsToSq(px, py);
-  if (!sq) return;
-
-  if (selectedSq && legalTargets.includes(sq)) {
-    const mvObj = chess.move({ from: selectedSq, to: sq, promotion: 'q' });
-    if (mvObj) {
-      selectedSq = null;
-      legalTargets = [];
-      playTone(mvObj.captured ? 320 : 540, 0.14, 'triangle');
-      let statusTag = 'playing';
-      let winnerColor = '';
-      if (chess.in_checkmate()) {
-        statusTag = 'checkmate';
-        winnerColor = mine;
-      } else if (chess.in_draw() || chess.in_stalemate() || chess.in_threefold_repetition()) {
-        statusTag = 'draw';
-      }
-      sendMove(chess.fen(), { from: mvObj.from, to: mvObj.to }, statusTag, winnerColor);
-      return;
-    }
-  }
-
-  const piece = chess.get(sq);
-  if (piece && piece.color === mine) {
-    selectedSq = sq;
-    legalTargets = chess.moves({ square: sq, verbose: true }).map(m => m.to);
-    playTone(680, 0.06);
-  } else {
-    selectedSq = null;
-    legalTargets = [];
-  }
-});
-
-function renderUI() {
-  if (!state) return;
-  if (state.fen) chess.load(state.fen);
-
-  const bar = document.getElementById('playersBar');
-  bar.innerHTML = '';
-  const slots = [
-    { role: 'w', label: 'White ♔', p: state.white, bg: '#ffffff', fg: '#1e272e' },
-    { role: 'b', label: 'Black ♚', p: state.black, bg: '#263238', fg: '#ffffff' }
-  ];
-  slots.forEach(s => {
-    const isTurn = state.started && !state.over && chess.turn() === s.role;
-    const card = document.createElement('div');
-    card.className = 'p-card' + (isTurn ? ' active' : '');
-    const pname = s.p ? s.p.name : 'Waiting...';
-    card.innerHTML = `
-      <div class="p-info">
-        <div class="piece-dot" style="background:${s.bg};color:${s.fg}">${s.role === 'w' ? '♔' : '♚'}</div>
-        <div>
-          <div class="p-name">${pname}</div>
-          <div class="p-tag">${isTurn ? '🎯 TURN' : s.label}</div>
-        </div>
-      </div>
-    `;
-    bar.appendChild(card);
-  });
-
-  const statusEl = document.getElementById('statusMsg');
-  const actionRow = document.getElementById('actionRow');
-  actionRow.innerHTML = '';
-  const mine = myColor();
-
-  if (!state.started) {
-    statusEl.innerText = state.last_log || 'White aur Black players join karein!';
-    if (!mine && (!state.white || !state.black)) {
-      const btnJ = document.createElement('button');
-      btnJ.className = 'btn btn-join';
-      btnJ.innerText = !state.white ? '♔ Join as White' : '♚ Join as Black';
-      btnJ.onclick = () => sendAction('join');
-      actionRow.appendChild(btnJ);
-    }
-    if (state.white && !state.black) {
-      const btnAI = document.createElement('button');
-      btnAI.className = 'btn btn-ai';
-      btnAI.innerText = '🤖 Play vs AI Bot';
-      btnAI.onclick = () => sendAction('vs_ai');
-      actionRow.appendChild(btnAI);
-    }
-  } else if (state.over) {
-    statusEl.innerText = state.last_log || 'Match Over!';
-    const btnR = document.createElement('button');
-    btnR.className = 'btn btn-join';
-    btnR.innerText = '🔄 New 3D Chess Match';
-    btnR.onclick = () => sendAction('rematch');
-    actionRow.appendChild(btnR);
-  } else {
-    const turnName = chess.turn() === 'w' ? state.white.name : state.black.name;
-    const chk = chess.in_check() ? ' ⚠️ CHECK!' : '';
-    if (mine && chess.turn() === mine) {
-      statusEl.innerText = `👉 Aapki baari hai (${mine === 'w' ? 'White' : 'Black'})!${chk}`;
-    } else {
-      statusEl.innerText = `⏳ ${turnName} ki baari hai...${chk}`;
-    }
-
-    const btnFlip = document.createElement('button');
-    btnFlip.className = 'btn btn-flip';
-    btnFlip.innerText = '🔄 Flip Board';
-    btnFlip.onclick = () => { flipped = !flipped; };
-    actionRow.appendChild(btnFlip);
-
-    // If vs AI and it's Black's turn, make AI move automatically
-    if (state.vs_ai && chess.turn() === 'b' && !actionBusy) {
-      actionBusy = true;
-      setTimeout(() => {
-        const aiMv = computeBotMove();
-        if (aiMv) {
-          chess.move(aiMv);
-          let st = 'playing', wc = '';
-          if (chess.in_checkmate()) { st = 'checkmate'; wc = 'b'; }
-          else if (chess.in_draw() || chess.in_stalemate()) { st = 'draw'; }
-          actionBusy = false;
-          sendMove(chess.fen(), { from: aiMv.from, to: aiMv.to }, st, wc, true);
-        } else {
-          actionBusy = false;
-        }
-      }, 550);
-    }
-  }
-}
-
-async function fetchState() {
-  if (actionBusy) return;
-  try {
-    const res = await fetch(`/api/chess3d?room=${encodeURIComponent(roomId)}`);
-    if (res.ok) {
-      state = await res.json();
-      if (myColor() === 'b' && !state.vs_ai) flipped = true;
-      renderUI();
-    }
-  } catch (e) {}
-}
-
-async function sendAction(action) {
-  if (actionBusy) return;
-  actionBusy = true;
-  try {
-    const res = await fetch('/api/chess3d', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ room: roomId, action, uid: String(user.id), name: user.name })
-    });
-    if (res.ok) state = await res.json();
-  } catch (e) {}
-  actionBusy = false;
-  renderUI();
-}
-
-async function sendMove(fen, lastMove, statusTag, winnerColor, isAi = false) {
-  if (actionBusy) return;
-  actionBusy = true;
-  try {
-    const res = await fetch('/api/chess3d', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        room: roomId,
-        action: 'move',
-        uid: isAi ? 'AI_BOT' : String(user.id),
-        fen,
-        last_move: lastMove,
-        status_tag: statusTag,
-        winner_color: winnerColor
-      })
-    });
-    if (res.ok) state = await res.json();
-  } catch (e) {}
-  actionBusy = false;
-  renderUI();
-}
-
-fetchState();
-setInterval(fetchState, 1400);
-</script>
-</body>
-</html>'''
-
-START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-
-def get_or_create_chess_room(room_id):
-    with CHESS3D_LOCK:
-        now = time.time()
-        for k in list(CHESS3D_ROOMS.keys()):
-            if now - CHESS3D_ROOMS[k].get('ts', 0) > 7200:
-                CHESS3D_ROOMS.pop(k, None)
-        if room_id not in CHESS3D_ROOMS:
-            CHESS3D_ROOMS[room_id] = {
-                'room': room_id,
-                'white': None,
-                'black': None,
-                'vs_ai': False,
-                'started': False,
-                'over': False,
-                'fen': START_FEN,
-                'last_move': None,
-                'last_log': 'Table ready! White aur Black join karein.',
-                'ts': now
-            }
-        return CHESS3D_ROOMS[room_id]
-
-def handle_3d_chess_post(data):
-    room_id = str(data.get('room', 'default'))[:24]
-    action = str(data.get('action', ''))
-    uid = str(data.get('uid', '')).strip()
-    uname = str(data.get('name', 'Player'))[:24]
-
-    room = get_or_create_chess_room(room_id)
-    if not uid:
-        return room
-
-    with CHESS3D_LOCK:
-        room['ts'] = time.time()
-        if action == 'rematch':
-            room['white'] = {'uid': uid, 'name': uname}
-            room['black'] = None
-            room['vs_ai'] = False
-            room['started'] = False
-            room['over'] = False
-            room['fen'] = START_FEN
-            room['last_move'] = None
-            room['last_log'] = f"{uname} (White) ne naya Chess table banaya!"
-            return room
-
-        if action == 'join':
-            if room['started']:
-                return room
-            if room['white'] is None:
-                room['white'] = {'uid': uid, 'name': uname}
-                room['last_log'] = f"{uname} White ♔ bane! Black ka intezar..."
-            elif str(room['white']['uid']) != uid and room['black'] is None:
-                room['black'] = {'uid': uid, 'name': uname}
-                room['started'] = True
-                room['last_log'] = f"Match shuru! {room['white']['name']} (White) ki pehli chaal."
-            return room
-
-        if action == 'vs_ai':
-            if not room['started'] and room['white'] and str(room['white']['uid']) == uid:
-                room['black'] = {'uid': 'AI_BOT', 'name': 'Mishra AI ♚'}
-                room['vs_ai'] = True
-                room['started'] = True
-                room['last_log'] = f"AI Match shuru! {room['white']['name']} ki chaal."
-            return room
-
-        if action == 'move' and room['started'] and not room['over']:
-            fen = str(data.get('fen', '')).strip()
-            if not fen:
-                return room
-            room['fen'] = fen
-            room['last_move'] = data.get('last_move')
-            st_tag = str(data.get('status_tag', 'playing'))
-            w_col = str(data.get('winner_color', ''))
-
-            if st_tag == 'checkmate':
-                room['over'] = True
-                win_p = room['white'] if w_col == 'w' else room['black']
-                w_name = win_p['name'] if win_p else 'Winner'
-                w_uid = str(win_p['uid']) if win_p else ''
-                room['last_log'] = f"🏆 CHECKMATE! {w_name} jeet gaye (+100 Coins)!"
-                if w_uid.isdigit():
-                    with DB_LOCK, connect() as c:
-                        c.execute('INSERT OR IGNORE INTO wallet(user_id,coins,last_daily) VALUES(?,0,?)', (int(w_uid), ''))
-                        c.execute('UPDATE wallet SET coins=coins+100 WHERE user_id=?', (int(w_uid),))
-            elif st_tag == 'draw':
-                room['over'] = True
-                room['last_log'] = "🤝 Match Draw! Koi nahi jeeta."
-            else:
-                turn_char = fen.split()[1] if len(fen.split()) > 1 else 'w'
-                nxt = room['white']['name'] if turn_char == 'w' else room['black']['name']
-                room['last_log'] = f"Ab {nxt} ki baari hai."
-            return room
-
-    return room
-
+# ---------------- HEALTH SERVER ----------------
 class Health(BaseHTTPRequestHandler):
     def _send_bytes(self, status, body, ctype='text/plain; charset=utf-8'):
         self.send_response(status)
@@ -1618,25 +252,9 @@ class Health(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
-        from urllib.parse import parse_qs
-        parsed = urlparse(self.path)
-        path = parsed.path
+        path = urlparse(self.path).path
         if path in ('/', '/health', '/healthz'):
             self._send_bytes(200, b'Mishra Guard Robot V4 is running')
-        elif path == '/ludo3d':
-            self._send_bytes(200, LUDO3D_HTML.encode('utf-8'), 'text/html; charset=utf-8')
-        elif path == '/api/ludo3d':
-            qs = parse_qs(parsed.query)
-            room_id = (qs.get('room') or ['default'])[0][:24]
-            room = get_or_create_3d_room(room_id)
-            self._send_bytes(200, json.dumps(room).encode('utf-8'), 'application/json')
-        elif path == '/chess3d':
-            self._send_bytes(200, CHESS3D_HTML.encode('utf-8'), 'text/html; charset=utf-8')
-        elif path == '/api/chess3d':
-            qs = parse_qs(parsed.query)
-            room_id = (qs.get('room') or ['default'])[0][:24]
-            room = get_or_create_chess_room(room_id)
-            self._send_bytes(200, json.dumps(room).encode('utf-8'), 'application/json')
         else:
             self._send_bytes(404, b'Not found')
 
@@ -1644,34 +262,14 @@ class Health(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        if parsed.path == '/api/ludo3d':
-            try:
-                length = int(self.headers.get('Content-Length', '0'))
-                raw = self.rfile.read(min(length, 8192)).decode('utf-8')
-                data = json.loads(raw) if raw else {}
-                room = handle_3d_ludo_post(data)
-                self._send_bytes(200, json.dumps(room).encode('utf-8'), 'application/json')
-            except Exception as e:
-                self._send_bytes(400, json.dumps({'error': str(e)}).encode('utf-8'), 'application/json')
-        elif parsed.path == '/api/chess3d':
-            try:
-                length = int(self.headers.get('Content-Length', '0'))
-                raw = self.rfile.read(min(length, 8192)).decode('utf-8')
-                data = json.loads(raw) if raw else {}
-                room = handle_3d_chess_post(data)
-                self._send_bytes(200, json.dumps(room).encode('utf-8'), 'application/json')
-            except Exception as e:
-                self._send_bytes(400, json.dumps({'error': str(e)}).encode('utf-8'), 'application/json')
-        else:
-            self._send_bytes(404, b'Not found')
+        self._send_bytes(404, b'Not found')
 
     def log_message(self, *args): pass
 
 def health_server():
     server = ThreadingHTTPServer(('0.0.0.0', PORT), Health)
     server.daemon_threads = True
-    log.info('Health & 3D Ludo server listening on 0.0.0.0:%s', PORT)
+    log.info('Health server listening on 0.0.0.0:%s', PORT)
     server.serve_forever()
 
 # ---------------- HELP ----------------
@@ -1723,8 +321,6 @@ HELP = '''🤖 <b>MISHRA GUARD ROBOT V4</b>
 <b>New Features & Games</b>
 /chatbot on|off — smart auto-reply (text, sticker & GIF) when called
 /whisper — secret whisper button (1. Specific User, 2. 1st Seen, 3. For All)
-/ludo — 🎲 Royal 3D Ludo King Mini App (+100 coins)
-/chess — ♟️ Royal 3D Chess Mini App 1v1 / vs AI (+100 coins)
 /spy — 🕵️ Undercover Spy Game (Host-start + Turn-by-Turn Chat Clues + Voting)
 /wordchain /wc — 🔤 Live Word Chain Elimination Game (+60 coins)
 /handcricket /hc — 🏏 2-Player Hand Cricket group game (+50 coins)
@@ -1749,26 +345,6 @@ HELP = '''🤖 <b>MISHRA GUARD ROBOT V4</b>
 
 @bot.message_handler(commands=['start', 'help', 'panel'])
 def help_cmd(m):
-    parts = (m.text or '').split(maxsplit=1)
-    if len(parts) > 1 and parts[1].strip().startswith(('gc_', 'dm_', 'ch_')):
-        room_id = parts[1].strip()[:24]
-        base = get_public_webapp_base()
-        if base:
-            if room_id.startswith('ch_'):
-                kb = types.InlineKeyboardMarkup()
-                kb.add(types.InlineKeyboardButton('♟️ Launch Royal 3D Chess Now', web_app=types.WebAppInfo(url=f"{base}/chess3d?room={room_id}")))
-                return bot.send_message(
-                    m.chat.id,
-                    f"♟️ <b>ROYAL 3D CHESS ROOM READY!</b>\nRoom ID: <code>{esc(room_id)}</code>\n\nNiche button dabakar 3D Chess Board open karein:",
-                    reply_markup=kb
-                )
-            kb = types.InlineKeyboardMarkup()
-            kb.add(types.InlineKeyboardButton('🎮 Launch 3D Ludo King Now', web_app=types.WebAppInfo(url=f"{base}/ludo3d?room={room_id}")))
-            return bot.send_message(
-                m.chat.id,
-                f"👑 <b>3D LUDO KING ROOM READY!</b>\nRoom ID: <code>{esc(room_id)}</code>\n\nNiche button dabakar 3D Board open karein:",
-                reply_markup=kb
-            )
     bot.send_message(m.chat.id, HELP)
 
 # ---------------- STATS & FUN ----------------
@@ -2584,6 +1160,10 @@ def moderation(m):
     if not need_admin(m): return
     cmd = m.text.split()[0].split('@')[0][1:].lower(); chat = m.chat.id
     if cmd in ('pin', 'unpin'):
+        if not has_admin_right(chat, m.from_user.id, 'can_pin_messages'):
+            return bot.reply_to(m, '⛔ Aapke paas messages pin/unpin karne ki permission nahi hai.')
+        if not bot_has_admin_right(chat, 'can_pin_messages'):
+            return bot.reply_to(m, '⛔ Bot ko Pin Messages permission dena zaroori hai.')
         try:
             if cmd == 'pin':
                 if not m.reply_to_message: return bot.reply_to(m, 'Reply to a message to pin it.')
@@ -2596,11 +1176,17 @@ def moderation(m):
     if uid in (m.from_user.id, bot.get_me().id): return bot.reply_to(m, 'Cannot apply this action to yourself or the bot.')
     try:
         if cmd in ('promote', 'demote'):
-            if not can_promote(chat, m.from_user.id):
-                return bot.reply_to(m, '⛔ Aapke paas naye admin add/remove karne ka right (Add Admins permission) nahi hai.')
-        if cmd in ('ban', 'kick', 'mute', 'warn'):
-            if admin(chat, uid):
-                return bot.reply_to(m, f'⛔ User <code>{uid}</code> ek group admin hain! Admin ko {cmd} nahi kiya ja sakta (pehle /demote karein).')
+            if not has_admin_right(chat, m.from_user.id, 'can_promote_members'):
+                return bot.reply_to(m, '⛔ Aapke paas Add Admins / Promote Members permission nahi hai.')
+            if not bot_has_admin_right(chat, 'can_promote_members'):
+                return bot.reply_to(m, '⛔ Bot ko Promote Members permission dena zaroori hai.')
+        if cmd in ('ban', 'kick', 'mute', 'unmute', 'warn', 'unwarn', 'unban'):
+            if not has_admin_right(chat, m.from_user.id, 'can_restrict_members'):
+                return bot.reply_to(m, '⛔ Aapke paas Restrict Members permission nahi hai.')
+            if not bot_has_admin_right(chat, 'can_restrict_members'):
+                return bot.reply_to(m, '⛔ Bot ko Restrict Members permission dena zaroori hai.')
+        if cmd in ('ban', 'kick', 'mute', 'warn') and admin(chat, uid):
+            return bot.reply_to(m, f'⛔ User <code>{uid}</code> ek group admin hain! Admin ko {cmd} nahi kiya ja sakta (pehle /demote karein).')
         if cmd == 'promote':
             kb = types.InlineKeyboardMarkup(row_width=1)
             kb.add(
@@ -2636,8 +1222,10 @@ def promote_callback(call):
     try:
         _, raw_uid, level = call.data.split(':', 2)
         uid = int(raw_uid); chat = call.message.chat.id
-        if not call.from_user or not admin(chat, call.from_user.id):
-            return bot.answer_callback_query(call.id, 'Only group admins can promote members.')
+        if not call.from_user or not has_admin_right(chat, call.from_user.id, 'can_promote_members'):
+            return bot.answer_callback_query(call.id, 'Add Admins permission required.', show_alert=True)
+        if not bot_has_admin_right(chat, 'can_promote_members'):
+            return bot.answer_callback_query(call.id, 'Bot ko Promote Members permission chahiye.', show_alert=True)
         if level == 'basic':
             rights = dict(can_manage_chat=True, can_delete_messages=True, can_manage_video_chats=True,
                 can_restrict_members=True, can_promote_members=False, can_change_info=True,
@@ -3018,7 +1606,7 @@ def fetch_ai_image_bytes(enhanced_prompt):
 
     # Engine 3: Fast Pollinations FLUX / Turbo fallback (with safe fallback URL parameters)
     import urllib.request, urllib.parse
-    clean_prompt = re.sub(r'(nsfw|nude|naked|sex|porn|xxx)', 'beautiful art', enhanced_prompt, flags=I)
+    clean_prompt = re.sub(r'(nsfw|nude|naked|sex|porn|xxx)', 'beautiful art', enhanced_prompt, flags=re.I)
     encoded = urllib.parse.quote(clean_prompt)
     seed = random.randint(1000, 99999999)
     ua_list = [
@@ -3044,6 +1632,7 @@ def fetch_ai_image_bytes(enhanced_prompt):
         except Exception:
             continue
     return None, None
+@bot.message_handler(commands=['img'])
 def ai_generate_image(m):
     p = (m.text or '').split(maxsplit=1)
     if len(p) < 2 or not p[1].strip():
@@ -3055,7 +1644,20 @@ def ai_generate_image(m):
         img_bytes, engine_name = fetch_ai_image_bytes(enhanced)
         if not img_bytes:
             raise RuntimeError('All image engines busy')
-        bio = io.BytesIO(img_bytes)
+        # Normalize provider output to a Telegram-friendly JPEG under the photo size limit.
+        with Image.open(io.BytesIO(img_bytes)) as generated:
+            generated.load()
+            if generated.mode in ('RGBA', 'LA') or 'transparency' in generated.info:
+                rgba = generated.convert('RGBA')
+                background = Image.new('RGB', rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.getchannel('A'))
+                generated = background
+            else:
+                generated = generated.convert('RGB')
+            generated.thumbnail((1024, 1024))
+            bio = io.BytesIO()
+            generated.save(bio, format='JPEG', quality=88, optimize=True)
+            bio.seek(0)
         bio.name = 'mishra_hd_art.jpg'
         bot.send_photo(
             m.chat.id,
@@ -4677,6 +3279,12 @@ ACTIVE_CRICKET = {}   # chat_id -> {'category': str, 'question': str, 'name': st
 ASKED_QUIZ_HASHES = defaultdict(set)
 CRICKET_LOCK = threading.Lock()
 
+def normalize_quiz_text(value):
+    return re.sub(r'[^\w\s]+', ' ', str(value or '').lower(), flags=re.UNICODE).replace('_', ' ').strip()
+
+def quiz_hash(question):
+    return hashlib.sha256(normalize_quiz_text(question).encode('utf-8')).hexdigest()
+
 def generate_ai_quiz_question(category_filter, asked_set):
     raw_key = GROQ_API_KEY or os.getenv('GROQ_API_KEY', '')
     api_key = str(raw_key).strip().strip("'").strip('"')
@@ -4685,58 +3293,47 @@ def generate_ai_quiz_question(category_filter, asked_set):
     try:
         import urllib.request
         cat_label = "🏏 HARD CRICKET QUIZ" if category_filter == 'cricket' else "🕉️ SPIRITUAL KNOWLEDGE QUIZ"
-        recent_avoid = list(asked_set)[-12:]
-        avoid_str = "; ".join(recent_avoid) if recent_avoid else "none"
+        recent_avoid = list(asked_set)[-25:]
+        avoid_str = "\n".join(recent_avoid) if recent_avoid else "none"
         if category_filter == 'cricket':
             sub_topic = random.choice([
                 "World Cup records", "Test cricket history", "IPL records",
-                "Indian cricket legends", "Famous cricket stadiums", "Bowling hat-tricks"
+                "Indian cricket legends", "Famous cricket stadiums", "Bowling hat-tricks",
+                "women's cricket", "recent international records", "historic series and trophies"
             ])
             topic_prompt = (
-                f"Generate 1 unique, hard cricket trivia question about {sub_topic} in Hinglish (Hindi written in English script) "
-                f"with a 1 or 2 word exact answer (a cricketer name, stadium, or number). "
-                f"Do NOT repeat any of these questions: [{avoid_str}]. "
-                f"Return ONLY valid JSON: {{\"question\": \"...\", \"answer\": \"...\", \"aliases\": [\"...\"]}}"
+                f"Generate one factually accurate, difficult cricket trivia question about {sub_topic} in Hinglish. "
+                "Answer should be short and unambiguous (name, stadium, or number). "
+                f"Avoid these previously asked questions, including close paraphrases: [{avoid_str}]. "
+                "Return ONLY JSON: {\"question\":\"...\",\"answer\":\"...\",\"aliases\":[\"...\"]}"
             )
         else:
             sub_topic = random.choice([
-                "Radha Krishna leela, Barsana, Gokul & Vrindavan",
-                "Shri Ram, Mata Sita, Lakshman & Ramayana",
-                "Bhagwan Mahadev, Mata Parvati, Kailash & 12 Jyotirlingas",
-                "Bhagwan Jagannath Puri, Balabhadra, Subhadra & Rath Yatra",
-                "Mahabharata heroes, Kurukshetra & Shrimad Bhagavad Gita",
-                "Bhakt Hanuman Ji, Sundarkand & Panchmukhi avatar",
-                "Bhagwan Vishnu ke Dashavatar (Narasimha, Vamana, Parashurama, Kalki)",
-                "Maa Durga, Navadurga, Shakti Peethas & Maa Lakshmi/Saraswati",
-                "Vedas, Upanishads, Puranas & Great Rishis (Valmiki, Vyas, Vishwamitra)"
+                "Radha Krishna leela, Barsana, Gokul & Vrindavan", "Shri Ram, Mata Sita, Lakshman & Ramayana",
+                "Mahadev, Parvati, Kailash & Jyotirlingas", "Jagannath Puri, Balabhadra, Subhadra & Rath Yatra",
+                "Mahabharata, Kurukshetra & Bhagavad Gita", "Hanuman Ji, Sundarkand & Panchmukhi avatar",
+                "Vishnu Dashavatar", "Maa Durga, Navadurga & Shakti Peethas", "Vedas, Upanishads, Puranas & Rishis"
             ])
             topic_prompt = (
-                f"Generate 1 unique, interesting Hindu spiritual trivia question specifically about {sub_topic} "
-                f"in Hinglish (Hindi written in English script) with a 1 or 2 word exact answer. "
-                f"Do NOT repeat any of these questions: [{avoid_str}]. "
-                f"Return ONLY valid JSON: {{\"question\": \"...\", \"answer\": \"...\", \"aliases\": [\"...\"]}}"
+                f"Generate one unique Hindu spiritual trivia question specifically about {sub_topic} in Hinglish. "
+                "Answer must be short and unambiguous. Respect that some details vary between traditions; ask about well-established facts. "
+                f"Avoid these previously asked questions, including close paraphrases: [{avoid_str}]. "
+                "Return ONLY JSON: {\"question\":\"...\",\"answer\":\"...\",\"aliases\":[\"...\"]}"
             )
-
-        # Try available Groq models in order
         for mod_name in ['openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant']:
             try:
                 payload = json.dumps({
                     'model': mod_name,
                     'messages': [
-                        {'role': 'system', 'content': 'You output strictly valid JSON only. No markdown, no extra text.'},
+                        {'role': 'system', 'content': 'Output strictly valid JSON only. Do not repeat or paraphrase the provided old questions.'},
                         {'role': 'user', 'content': topic_prompt}
                     ],
                     'max_tokens': 240,
                     'temperature': 0.95
                 }).encode('utf-8')
                 req = urllib.request.Request(
-                    'https://api.groq.com/openai/v1/chat/completions',
-                    data=payload,
-                    headers={
-                        'Authorization': f'Bearer {api_key}',
-                        'Content-Type': 'application/json',
-                        'User-Agent': 'Mozilla/5.0'
-                    },
+                    'https://api.groq.com/openai/v1/chat/completions', data=payload,
+                    headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'},
                     method='POST'
                 )
                 with urllib.request.urlopen(req, timeout=12) as resp:
@@ -4747,103 +3344,103 @@ def generate_ai_quiz_question(category_filter, asked_set):
                 q_txt = str(obj.get('question', '')).strip()
                 ans_txt = str(obj.get('answer', '')).strip()
                 aliases = [str(a).strip().lower() for a in obj.get('aliases', []) if str(a).strip()]
-                if ans_txt.lower() not in aliases:
+                if ans_txt and normalize_quiz_text(ans_txt) not in {normalize_quiz_text(a) for a in aliases}:
                     aliases.append(ans_txt.lower())
-                if q_txt and ans_txt and q_txt not in asked_set:
+                q_norm = normalize_quiz_text(q_txt)
+                if q_txt and ans_txt and q_norm and q_norm not in {normalize_quiz_text(x) for x in asked_set}:
                     return (cat_label, q_txt, ans_txt, aliases)
-            except Exception:
+            except Exception as e:
+                log.debug('Quiz Groq model %s failed: %s', mod_name, e)
                 continue
     except Exception:
-        pass
+        log.exception('AI quiz generation failed')
     return None
 
 def post_cricket_question(chat_id, reply_to_id=None, category_filter=None):
     if category_filter not in ('cricket', 'spiritual'):
         category_filter = random.choice(['cricket', 'spiritual'])
-
     with DB_LOCK, connect() as c:
-        rows = c.execute('SELECT question_hash FROM asked_quizzes WHERE chat_id=? AND category=?', (chat_id, category_filter)).fetchall()
-        asked_db = {r['question_hash'] for r in rows}
-
+        rows = c.execute('SELECT question_hash,question_text FROM asked_quizzes WHERE chat_id=? AND category=?', (chat_id, category_filter)).fetchall()
+    asked_norm = set()
+    asked_texts = []
+    for r in rows:
+        stored = (r['question_text'] or '').strip()
+        oldval = (r['question_hash'] or '').strip()
+        if stored:
+            asked_texts.append(stored)
+            asked_norm.add(normalize_quiz_text(stored))
+        # Legacy versions stored raw question text in the question_hash column.
+        if oldval and len(oldval) != 64:
+            asked_norm.add(normalize_quiz_text(oldval))
+            asked_texts.append(oldval)
+        elif oldval:
+            # New SHA-256 rows can be compared directly against candidate hashes.
+            asked_norm.add('hash:' + oldval)
     with CRICKET_LOCK:
-        asked = asked_db | ASKED_QUIZ_HASHES[chat_id]
+        asked_texts.extend(ASKED_QUIZ_HASHES[chat_id])
+        asked_norm.update(normalize_quiz_text(q) for q in ASKED_QUIZ_HASHES[chat_id])
         pool = [q for q in HARD_QUIZ_BANK if (category_filter == 'cricket' and 'CRICKET' in q[0]) or (category_filter == 'spiritual' and 'SPIRITUAL' in q[0])]
-        unasked_pool = [q for q in pool if q[1] not in asked]
+        unasked_pool = [q for q in pool if normalize_quiz_text(q[1]) not in asked_norm and quiz_hash(q[1]) not in {x.removeprefix('hash:') for x in asked_norm if x.startswith('hash:')}]
 
-    chosen = None
-    # Always generate brand-new AI questions first (95% priority) so every single question is fresh!
-    if random.random() < 0.95 or not unasked_pool:
-        ai_q = generate_ai_quiz_question(category_filter, asked)
-        if ai_q:
-            chosen = ai_q
-
+    chosen = generate_ai_quiz_question(category_filter, asked_texts) if GROQ_API_KEY else None
+    if chosen and (normalize_quiz_text(chosen[1]) in asked_norm or quiz_hash(chosen[1]) in {x.removeprefix('hash:') for x in asked_norm if x.startswith('hash:')}):
+        chosen = None
     if chosen is None:
-        if not unasked_pool:
-            with DB_LOCK, connect() as c:
-                c.execute('DELETE FROM asked_quizzes WHERE chat_id=? AND category=?', (chat_id, category_filter))
-            with CRICKET_LOCK:
-                for q in pool:
-                    ASKED_QUIZ_HASHES[chat_id].discard(q[1])
-            unasked_pool = list(pool)
-        chosen = random.choice(unasked_pool)
+        if unasked_pool:
+            chosen = random.choice(unasked_pool)
+        else:
+            notice = ('❌ Is group mein is category ke saare saved questions pooch chuke hain. '
+                      'Naye AI questions ke liye Render par <code>GROQ_API_KEY</code> set hona chahiye.')
+            try: bot.send_message(chat_id, notice, reply_to_message_id=reply_to_id)
+            except Exception: pass
+            return False
 
     category, question, display_ans, answers = chosen
+    q_norm = normalize_quiz_text(question)
+    q_digest = quiz_hash(question)
     with DB_LOCK, connect() as c:
-        c.execute('INSERT OR IGNORE INTO asked_quizzes(chat_id,category,question_hash,asked_at) VALUES(?,?,?,?)',
-                  (chat_id, category_filter, question, time.time()))
+        c.execute('INSERT OR IGNORE INTO asked_quizzes(chat_id,category,question_hash,asked_at,question_text) VALUES(?,?,?,?,?)',
+                  (chat_id, category_filter, q_digest, time.time(), question))
     with CRICKET_LOCK:
         ASKED_QUIZ_HASHES[chat_id].add(question)
         ACTIVE_CRICKET[chat_id] = {
-            'category': category,
-            'question': question,
-            'name': display_ans,
-            'answers': [a.lower() for a in answers],
-            'asked_at': time.time()
+            'category': category, 'question': question, 'name': display_ans,
+            'answers': [normalize_quiz_text(a) for a in answers], 'asked_at': time.time()
         }
     text = (
-        f"<b>{category}</b>\n\n"
-        f"❓ <b>Sawal:</b> {esc(question)}\n\n"
+        f"<b>{category}</b>\n\n❓ <b>Sawal:</b> {esc(question)}\n\n"
         f"👇 <i>Neeche sahi jawab likhein! Pehle sahi jawab dene wale ko <b>+75 Coins</b> milenge!</i>"
     )
     try:
         bot.send_message(chat_id, text, reply_to_message_id=reply_to_id)
+        return True
     except Exception:
-        pass
+        log.exception('Failed sending quiz question')
+        return False
 
 def check_cricket_answer(m):
     if not m.text or m.text.startswith('/'):
         return False
     chat = m.chat.id
+    guess = normalize_quiz_text(m.text)
+    if not guess:
+        return False
     with CRICKET_LOCK:
         q = ACTIVE_CRICKET.get(chat)
         if not q:
             return False
-        guess = re.sub(r'[^a-z0-9\s]', '', m.text.lower()).strip()
-        if not guess:
-            return False
-        matched = False
-        for ans in q['answers']:
-            if guess == ans or (len(ans) >= 4 and ans in guess):
-                matched = True
-                break
+        matched = any(guess == ans or (len(ans) >= 4 and ans in guess) for ans in q['answers'])
         if matched:
             winner_data = ACTIVE_CRICKET.pop(chat)
         else:
             return False
-
     uid = m.from_user.id
     with DB_LOCK, connect() as c:
         c.execute('INSERT OR IGNORE INTO wallet(user_id,coins,last_daily) VALUES(?,0,?)', (uid, ''))
         c.execute('UPDATE wallet SET coins=coins+75 WHERE user_id=?', (uid,))
         row = c.execute('SELECT coins FROM wallet WHERE user_id=?', (uid,)).fetchone()
     bal = row['coins'] if row else 75
-    bot.reply_to(
-        m,
-        f"🎉 <b>BILKUL SAHI JAWAB!</b>\n"
-        f"🏆 Winner: <a href=\"tg://user?id={uid}\">{esc(user_name(m.from_user))}</a>\n"
-        f"✅ Sahi Uttar: <b>{esc(winner_data['name'])}</b>\n"
-        f"🪙 Reward: <b>+75 Coins</b> (Total Balance: <b>{bal}</b>)"
-    )
+    bot.reply_to(m, f"🎉 <b>BILKUL SAHI JAWAB!</b>\n🏆 Winner: <a href=\"tg://user?id={uid}\">{esc(user_name(m.from_user))}</a>\n✅ Sahi Uttar: <b>{esc(winner_data['name'])}</b>\n🪙 Reward: <b>+75 Coins</b> (Total Balance: <b>{bal}</b>)")
     return True
 
 @bot.message_handler(commands=['cricket', 'guess'])
@@ -4894,56 +3491,6 @@ def hourly_cricket_loop():
                 time.sleep(1.5)
         except Exception:
             log.exception('2-hour quiz loop error')
-
-# ---------------- 3D LUDO KING MINI APP LAUNCHER (/ludo) ----------------
-LUDO_SAFE_INDICES = {0, 8, 13, 21, 26, 34, 39, 47}
-
-def get_public_webapp_base():
-    return (os.getenv('WEBAPP_URL', '') or os.getenv('RENDER_EXTERNAL_URL', '')).strip().rstrip('/')
-
-@bot.message_handler(commands=['ludo'])
-def ludo_cmd(m):
-    base = get_public_webapp_base()
-    if not base:
-        return bot.reply_to(
-            m,
-            "⚠️ <b>3D Ludo Mini App URL set nahi hai!</b>\n"
-            "Render Environment mein <code>WEBAPP_URL</code> add karein."
-        )
-
-    bot_uname = ''
-    try:
-        bot_uname = bot.get_me().username
-    except Exception:
-        pass
-
-    if not group(m):
-        room_id = f"dm_{m.from_user.id}"
-        kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton('🎮 Open 3D Ludo King', web_app=types.WebAppInfo(url=f"{base}/ludo3d?room={room_id}")))
-        return bot.reply_to(
-            m,
-            "👑 <b>MISHRA 3D LUDO KING</b> 👑\n"
-            "Niche button dabakar 3D Ludo Board open karein:",
-            reply_markup=kb
-        )
-
-    room_id = f"gc_{abs(m.chat.id)}_{uuid.uuid4().hex[:4]}"
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    if bot_uname:
-        kb.add(types.InlineKeyboardButton('🎮 Play 3D Ludo King (2-4 Players)', url=f"https://t.me/{bot_uname}?startapp={room_id}"))
-    else:
-        kb.add(types.InlineKeyboardButton('🎮 Play 3D Ludo King (2-4 Players)', url=f"{base}/ludo3d?room={room_id}"))
-
-    bot.send_message(
-        m.chat.id,
-        f"👑 <b>MISHRA 3D LUDO KING ARENA</b> 👑\n\n"
-        f"🎲 <b>Room ID:</b> <code>{room_id}</code>\n"
-        f"✨ <i>Full 3D Board, 3D Cube Dice, smooth goti animation & real sound effects!</i>\n"
-        f"🏆 Winner ko milenge <b>+100 Coins</b>!\n\n"
-        f"👇 <i>Sabhi players niche button dabakar ek hi 3D room mein join karein:</i>",
-        reply_markup=kb
-    )
 
 # ---------------- GROUP GAME 1: HAND CRICKET (/handcricket & /hc) ----------------
 HC_GAMES = {}
@@ -5151,50 +3698,6 @@ def hc_callback(call):
                 bot.edit_message_text(hc_status_text(game), call.message.chat.id, call.message.message_id, reply_markup=hc_keyboard(gid, game))
             except Exception:
                 pass
-
-# ---------------- ROYAL 3D CHESS MINI APP LAUNCHER (/chess) ----------------
-@bot.message_handler(commands=['chess', '3dchess'])
-def chess_cmd(m):
-    base = get_public_webapp_base()
-    if not base:
-        return bot.reply_to(
-            m,
-            "⚠️ <b>3D Chess Mini App URL set nahi hai!</b>\n"
-            "Render Environment mein <code>WEBAPP_URL</code> add karein."
-        )
-    bot_uname = ''
-    try:
-        bot_uname = bot.get_me().username
-    except Exception:
-        pass
-
-    if not group(m):
-        room_id = f"ch_{m.from_user.id}"
-        kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton('♟️ Open Royal 3D Chess', web_app=types.WebAppInfo(url=f"{base}/chess3d?room={room_id}")))
-        return bot.reply_to(
-            m,
-            "♟️ <b>MISHRA ROYAL 3D CHESS</b> ♟️\n"
-            "Niche button dabakar 3D Chess Board open karein:",
-            reply_markup=kb
-        )
-
-    room_id = f"ch_{abs(m.chat.id)}_{uuid.uuid4().hex[:4]}"
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    if bot_uname:
-        kb.add(types.InlineKeyboardButton('♟️ Play Royal 3D Chess (1v1 / vs AI)', url=f"https://t.me/{bot_uname}?startapp={room_id}"))
-    else:
-        kb.add(types.InlineKeyboardButton('♟️ Play Royal 3D Chess (1v1 / vs AI)', url=f"{base}/chess3d?room={room_id}"))
-
-    bot.send_message(
-        m.chat.id,
-        f"♟️ <b>MISHRA ROYAL 3D CHESS ARENA</b> ♟️\n\n"
-        f"🆔 <b>Room ID:</b> <code>{room_id}</code>\n"
-        f"✨ <i>Sculpted 3D Pieces, Legal Move Highlights, Check/Checkmate & vs AI Mode!</i>\n"
-        f"🏆 Winner ko milenge <b>+100 Coins</b>!\n\n"
-        f"👇 <i>White aur Black players niche button dabakar 3D Board join karein:</i>",
-        reply_markup=kb
-    )
 
 # ---------------- GROUP GAME 2: UPGRADED UNDERCOVER SPY GAME (/spy) ----------------
 SPY_WORD_PAIRS = [

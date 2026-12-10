@@ -3320,7 +3320,21 @@ def generate_ai_quiz_question(category_filter, asked_set):
                 f"Avoid these previously asked questions, including close paraphrases: [{avoid_str}]. "
                 "Return ONLY JSON: {\"question\":\"...\",\"answer\":\"...\",\"aliases\":[\"...\"]}"
             )
-        for mod_name in ['openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant']:
+        # Use the same configured Groq model as /ai first, then try fallbacks.
+        configured_model = str(GROQ_MODEL or os.getenv('GROQ_MODEL', '')).strip().strip("'").strip('"')
+        candidate_models = []
+        if configured_model:
+            candidate_models.append(configured_model)
+        for fallback_model in [
+            'openai/gpt-oss-20b',
+            'llama-3.3-70b-versatile',
+            'llama-3.1-8b-instant',
+            'openai/gpt-oss-120b'
+        ]:
+            if fallback_model not in candidate_models:
+                candidate_models.append(fallback_model)
+
+        for mod_name in candidate_models:
             try:
                 payload = json.dumps({
                     'model': mod_name,

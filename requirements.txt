@@ -2,3 +2,5 @@ pyTelegramBotAPI>=4.26,<5
 Pillow>=10.0,<13
 yt-dlp>=2025.1.15
 openai>=1.0,<3
+psycopg2-binary>=2.9.9,<3
+requests>=2.31,<3

@@ -1,19 +1,25 @@
 services:
   - type: web
-    name: mishra-guard-robot
+    name: advanced-telegram-group-bot
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
     healthCheckPath: /
-    disk:
-      name: bot-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: BOT_TOKEN
         sync: false
-      - key: DATABASE_PATH
-        value: /var/data/bot_data.sqlite3
+      - key: DATABASE_URL
+        sync: false
+      - key: OWNER_ID
+        value: "8359672175"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: "llama-3.1-8b-instant"
+      - key: HF_TOKEN
+        sync: false
+      - key: INSTAGRAM_COOKIES
+        sync: false
       - key: PYTHON_VERSION
         value: 3.11.9

@@ -47,7 +47,74 @@ if COOKIES_DATA:
 
 
 # ---------------- DATABASE ----------------
+# PostgreSQL compatibility layer. Set DATABASE_URL on Render to enable Neon.
+DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
+
+class _PGCursor:
+    def __init__(self, cur): self._cur = cur
+    @property
+    def rowcount(self): return self._cur.rowcount
+    def fetchone(self): return self._cur.fetchone()
+    def fetchall(self): return self._cur.fetchall()
+
+class _PGConnection:
+    def __init__(self, raw): self.raw = raw
+    def __enter__(self): return self
+    def __exit__(self, typ, val, tb):
+        try:
+            if typ is None: self.raw.commit()
+            else: self.raw.rollback()
+        finally: self.raw.close()
+    def close(self): self.raw.close()
+    def _sql(self, sql):
+        s = sql.strip()
+        # SQLite metadata migrations -> PostgreSQL information_schema.
+        m = re.fullmatch(r'PRAGMA\s+table_info\((\w+)\)', s, re.I)
+        if m:
+            table = m.group(1)
+            cur = self.raw.cursor(cursor_factory=__import__('psycopg2').extras.RealDictCursor)
+            cur.execute("SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=%s ORDER BY ordinal_position", (table,))
+            return cur, True
+        is_ignore = bool(re.match(r'INSERT\s+OR\s+IGNORE\s+INTO', s, re.I))
+        s = re.sub(r'INSERT\s+OR\s+IGNORE\s+INTO', 'INSERT INTO', s, flags=re.I)
+        if re.search(r'INSERT\s+OR\s+REPLACE\s+INTO\s+lock_approved', sql, re.I):
+            s = re.sub(r'INSERT\s+OR\s+REPLACE\s+INTO', 'INSERT INTO', s, flags=re.I)
+            s = s.rstrip().rstrip(';') + ' ON CONFLICT(chat_id,user_id) DO UPDATE SET approved_by=EXCLUDED.approved_by, created_at=EXCLUDED.created_at'
+        s = s.replace("strftime('%s',s.last_active)", "EXTRACT(EPOCH FROM NULLIF(s.last_active,'')::timestamptz)")
+        s = re.sub(r"datetime\('now'\)", "CURRENT_TIMESTAMP::text", s, flags=re.I)
+        s = re.sub(r'MAX\(global_afk\.since,excluded\.since\)', 'GREATEST(global_afk.since,EXCLUDED.since)', s, flags=re.I)
+        s = re.sub(r'MAX\(global_users\.last_seen,excluded\.last_seen\)', 'GREATEST(global_users.last_seen,EXCLUDED.last_seen)', s, flags=re.I)
+        # Use PostgreSQL BIGINT for Telegram's 52-bit IDs and DOUBLE PRECISION for Unix timestamps.
+        s = re.sub(r'\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b', 'BIGSERIAL PRIMARY KEY', s, flags=re.I)
+        s = re.sub(r'\bINTEGER\b', 'BIGINT', s, flags=re.I)
+        s = re.sub(r'\bREAL\b', 'DOUBLE PRECISION', s, flags=re.I)
+        s = s.replace('?', '%s')
+        if is_ignore and 'ON CONFLICT' not in s.upper():
+            s = s.rstrip().rstrip(';') + ' ON CONFLICT DO NOTHING'
+        return s
+    def execute(self, sql, params=()):
+        import psycopg2.extras
+        result = self._sql(sql)
+        if isinstance(result, tuple): return _PGCursor(result[0])
+        cur = self.raw.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute(result, params or ())
+        return _PGCursor(cur)
+    def executescript(self, script):
+        for statement in script.split(';'):
+            if statement.strip(): self.execute(statement)
+
 def connect():
+    if DATABASE_URL:
+        try:
+            import psycopg2
+            import psycopg2.extras
+        except ImportError as exc:
+            raise RuntimeError('DATABASE_URL is set but psycopg2-binary is missing from requirements.txt') from exc
+        pg_kwargs = {'connect_timeout': 20}
+        if 'sslmode=' not in DATABASE_URL.lower():
+            pg_kwargs['sslmode'] = 'require'
+        raw = psycopg2.connect(DATABASE_URL, **pg_kwargs)
+        return _PGConnection(raw)
     c = sqlite3.connect(DB_PATH, timeout=30)
     c.row_factory = sqlite3.Row
     return c
@@ -101,6 +168,15 @@ def init_db():
         quiz_cols = {r['name'] for r in c.execute('PRAGMA table_info(asked_quizzes)').fetchall()}
         if 'question_text' not in quiz_cols:
             c.execute("ALTER TABLE asked_quizzes ADD COLUMN question_text TEXT DEFAULT ''")
+        if DATABASE_URL:
+            real_cols = c.execute(
+                "SELECT table_name, column_name FROM information_schema.columns "
+                "WHERE table_schema=current_schema() AND data_type='real'"
+            ).fetchall()
+            for rc in real_cols:
+                tname, cname = rc['table_name'], rc['column_name']
+                if re.fullmatch(r'[a-z_][a-z0-9_]*', tname) and re.fullmatch(r'[a-z_][a-z0-9_]*', cname):
+                    c.execute(f'ALTER TABLE "{tname}" ALTER COLUMN "{cname}" TYPE DOUBLE PRECISION')
 
 def setting(chat, key, default='off'):
     with DB_LOCK, connect() as c:
@@ -225,12 +301,12 @@ def target_id(m):
         username = token.lstrip('@').lower()
         with DB_LOCK, connect() as c:
             r = c.execute(
-                'SELECT user_id FROM global_users WHERE lower(replace(username, "@", ""))=? LIMIT 1',
+                'SELECT user_id FROM global_users WHERE lower(replace(username, '@', ''))=? LIMIT 1',
                 (username,)
             ).fetchone()
             if not r:
                 r = c.execute(
-                    'SELECT user_id FROM stats WHERE lower(replace(username, "@", ""))=? '
+                    'SELECT user_id FROM stats WHERE lower(replace(username, '@', ''))=? '
                     'ORDER BY last_active DESC LIMIT 1',
                     (username,)
                 ).fetchone()
@@ -239,6 +315,102 @@ def target_id(m):
 
 def target_usage(m):
     return bot.reply_to(m, 'Reply to the user, or use a known @username or numeric Telegram user ID. A username must have been seen in this group before.')
+
+
+# ---------------- OWNER RANKING & COIN CONTROLS ----------------
+OWNER_ID = int(os.getenv('OWNER_ID') or '8359672175')
+
+def _owner_target(m, token=None):
+    if m.reply_to_message and m.reply_to_message.from_user:
+        u = m.reply_to_message.from_user
+        if not getattr(u, 'is_bot', False):
+            remember_user(m.chat.id, u)
+            return int(u.id), user_name(u), getattr(u, 'username', None)
+
+    for ent in (getattr(m, 'entities', None) or []):
+        if ent.type == 'text_mention' and getattr(ent, 'user', None):
+            u = ent.user
+            if not getattr(u, 'is_bot', False):
+                remember_user(m.chat.id, u)
+                return int(u.id), user_name(u), getattr(u, 'username', None)
+
+    if not token:
+        return None
+    token = token.strip().rstrip(',;')
+    if token.isdigit():
+        uid = int(token)
+        with DB_LOCK, connect() as c:
+            row = c.execute('SELECT name,username FROM global_users WHERE user_id=?', (uid,)).fetchone()
+        return uid, (row['name'] if row and row['name'] else f'User {uid}'), (row['username'] if row else None)
+
+    if token.startswith('@') or re.fullmatch(r'[A-Za-z0-9_]{5,32}', token):
+        uname = token.lstrip('@').lower()
+        with DB_LOCK, connect() as c:
+            row = c.execute('SELECT user_id,name,username FROM global_users WHERE lower(replace(username, '@', ''))=? LIMIT 1', (uname,)).fetchone()
+            if not row:
+                row = c.execute('SELECT user_id,name,username FROM stats WHERE lower(replace(username, '@', ''))=? ORDER BY last_active DESC LIMIT 1', (uname,)).fetchone()
+        if row:
+            return int(row['user_id']), (row['name'] or token), (row['username'] or uname)
+    return None
+
+def _owner_parse(m):
+    if not m.from_user or m.from_user.id != OWNER_ID:
+        bot.reply_to(m, '⛔ Owner only command.'); return None
+    parts = (m.text or m.caption or '').split()
+    # Telegram commands may be sent as /command@ThisBot; only the last token is amount.
+    if len(parts) < (2 if m.reply_to_message else 3) or not parts[-1].lstrip('-').isdigit():
+        bot.reply_to(m, 'Usage: /addrank @username 500  |  /addrank 123456789 500  |  reply to user and send /addrank 500')
+        return None
+    amount = int(parts[-1])
+    target_token = parts[1] if len(parts) >= 3 else None
+    target = _owner_target(m, target_token)
+    if not target:
+        bot.reply_to(m, '❌ User nahi mila. Reply karke command bhejo, numeric Telegram ID do, ya pehle se bot ke database mein saved @username use karo. Telegram Bot API unknown @username ko ID mein resolve nahi kar sakta.')
+        return None
+    uid, name, username = target
+    return uid, name, username, amount
+
+@bot.message_handler(commands=['addrank','setrank','removerank'])
+def owner_rank_cmd(m):
+    parsed = _owner_parse(m)
+    if not parsed: return
+    uid, name, username, amount = parsed
+    cmd = (m.text or '').split()[0].split('@')[0][1:].lower()
+    with DB_LOCK, connect() as c:
+        if group(m):
+            row = c.execute('SELECT count FROM stats WHERE chat_id=? AND user_id=?', (m.chat.id, uid)).fetchone()
+            old = int(row['count'] or 0) if row else 0
+            value = max(0, amount) if cmd == 'setrank' else max(0, old + amount if cmd == 'addrank' else old - abs(amount))
+            c.execute('''INSERT INTO stats(chat_id,user_id,name,username,count,last_active)
+                         VALUES(?,?,?,?,?,datetime('now')) ON CONFLICT(chat_id,user_id) DO UPDATE SET
+                         name=excluded.name,username=excluded.username,count=excluded.count''',
+                      (m.chat.id, uid, name, username, value))
+        else:
+            row = c.execute('SELECT chat_id,count FROM stats WHERE user_id=? ORDER BY last_active DESC LIMIT 1', (uid,)).fetchone()
+            old = int(row['count'] or 0) if row else 0
+            value = max(0, amount) if cmd == 'setrank' else max(0, old + amount if cmd == 'addrank' else old - abs(amount))
+            if row:
+                c.execute('UPDATE stats SET count=? WHERE user_id=?', (value, uid))
+            else:
+                c.execute('''INSERT INTO stats(chat_id,user_id,name,username,count,last_active)
+                             VALUES(?,?,?,?,?,datetime('now')) ON CONFLICT(chat_id,user_id) DO UPDATE SET
+                             name=excluded.name,username=excluded.username,count=excluded.count''',
+                          (m.chat.id, uid, name, username, value))
+    bot.reply_to(m, f'✅ {cmd}: <code>{esc(name)}</code> (ID: <code>{uid}</code>) ranking {old} → <b>{value}</b>. Overall ranking update hui. Weekly/Daily counts real message events se hi calculate honge.')
+
+@bot.message_handler(commands=['addcoins','setcoins'])
+def owner_coins_cmd(m):
+    parsed = _owner_parse(m)
+    if not parsed: return
+    uid, name, username, amount = parsed
+    cmd = (m.text or '').split()[0].split('@')[0][1:].lower()
+    with DB_LOCK, connect() as c:
+        c.execute('INSERT INTO wallet(user_id,coins,last_daily) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING', (uid,0,''))
+        row = c.execute('SELECT coins FROM wallet WHERE user_id=?', (uid,)).fetchone()
+        old = int(row['coins'] or 0)
+        value = max(0, amount) if cmd == 'setcoins' else max(0, old + amount)
+        c.execute('UPDATE wallet SET coins=? WHERE user_id=?', (value,uid))
+    bot.reply_to(m, f'✅ {cmd}: <code>{esc(name)}</code> (ID: <code>{uid}</code>) coins {old} → <b>{value}</b>.')
 
 # ---------------- HEALTH SERVER ----------------
 class Health(BaseHTTPRequestHandler):
@@ -294,8 +466,8 @@ HELP = '''🤖 <b>MISHRA GUARD ROBOT V4</b>
 /pin /unpin /del /delete /purge
 
 <b>Complete lock controls</b>
-/lock [all|media|sticker|photo|video|gif|document|audio|voice|poll|webpreview]
-/unlock [all|media|sticker|photo|video|gif|document|audio|voice|poll|webpreview]
+/lock [all|media|sticker|photo|video|gif|document|audio|voice|poll|link|forward]
+/unlock [all|media|sticker|photo|video|gif|document|audio|voice|poll|link|forward]
 /approve /unapprove /approved — lock whitelist
 
 <b>Filters & protection</b>
@@ -321,14 +493,10 @@ HELP = '''🤖 <b>MISHRA GUARD ROBOT V4</b>
 <b>New Features & Games</b>
 /chatbot on|off — smart auto-reply (text, sticker & GIF) when called
 /whisper — secret whisper button (1. Specific User, 2. 1st Seen, 3. For All)
-/spy — 🕵️ Undercover Spy Game (Host-start + Turn-by-Turn Chat Clues + Voting)
 /wordchain /wc — 🔤 Live Word Chain Elimination Game (+60 coins)
-/handcricket /hc — 🏏 2-Player Hand Cricket group game (+50 coins)
 /rps — 🪨📄✂️ Rock-Paper-Scissors 1v1 Duel (+30 coins)
 /fasttype /race — ⚡ Anti-Copy Fast Typing Race (+40 coins)
-/tod — 🍾 Spin-the-Bottle Truth & Dare Wheel
-/ttt /tictactoe — ❌⭕ multiplayer Tic-Tac-Toe game (+30 coins)
-/style TEXT — convert text into 10+ stylish fancy fonts
+/style TEXT — Groq AI stylish names with hearts & symbols
 /cricket [on|off] — unlimited AI hard cricket quiz & auto toggle
 /spiritual [on|off] — unlimited AI spiritual quiz & auto toggle
 
@@ -340,7 +508,7 @@ HELP = '''🤖 <b>MISHRA GUARD ROBOT V4</b>
 /img prompt — HD AI image (HF FLUX + AI Horde Juggernaut XL + Pollinations)
 
 ━━━━━━━━━━━━━━━━━━━━
-👑 <b>Bot Owner:</b> Shivam Mishra
+👑 <b>Bot Owner:</b> Mishra Robot
 📢 <b>Join our channel:</b> @dreamers_adda'''
 
 @bot.message_handler(commands=['start', 'help', 'panel'])
@@ -358,7 +526,7 @@ def ranking_text(chat, period):
             query = ('SELECT s.name,COUNT(e.user_id) AS total '
                      'FROM message_events e JOIN stats s ON s.chat_id=e.chat_id AND s.user_id=e.user_id '
                      'WHERE e.chat_id=? AND e.created_at>=? '
-                     'GROUP BY e.user_id ORDER BY total DESC LIMIT 10')
+                     'GROUP BY e.user_id, s.name ORDER BY total DESC LIMIT 10')
             rows = c.execute(query, (chat, time.time()-seconds)).fetchall()
             label = 'Weekly (last 7 days)' if period == 'weekly' else 'Daily (last 24 hours)'
         else:
@@ -508,7 +676,7 @@ def ship(m):
     if len(users) < 2: return bot.reply_to(m, 'Need at least two active members.')
     a, b = random.sample(users, 2); pct = random.randint(30, 100)
     with DB_LOCK, connect() as c:
-        c.execute('INSERT INTO ships VALUES(?,?,?,?,?,?,?)', (m.chat.id, today, a['user_id'], b['user_id'], a['name'], b['name'], pct))
+        c.execute('INSERT INTO ships VALUES(?,?,?,?,?,?,?) ON CONFLICT(chat_id,day) DO NOTHING', (m.chat.id, today, a['user_id'], b['user_id'], a['name'], b['name'], pct))
     mention1 = f"<a href=\"tg://user?id={a['user_id']}\">{esc(a['name'])}</a>"
     mention2 = f"<a href=\"tg://user?id={b['user_id']}\">{esc(b['name'])}</a>"
     bot.send_message(m.chat.id, f"💘 Today's match: {mention1} ❤️ {mention2}\nCompatibility: <b>{pct}%</b>\n<code>{'█'*(pct//10)}{'░'*(10-pct//10)}</code>")
@@ -610,7 +778,7 @@ def anti(m):
 def antispam_callback(call):
     try:
         chat = call.message.chat.id
-        if not call.from_user or not can_promote(chat, call.from_user.id):
+        if not call.from_user or not admin(chat, call.from_user.id):
             return bot.answer_callback_query(call.id, 'Only group admins can change anti-spam settings.')
         _, kind, value = call.data.split(':', 2)
         if kind == 'threshold' and value in {'3','5','7','10','15','20'}:
@@ -1549,9 +1717,9 @@ def generate_via_aihorde(enhanced_prompt):
         "params": {
             "sampler_name": "k_euler_a",
             "cfg_scale": 7.0,
-            "width": 768,
-            "height": 768,
-            "steps": 22,
+            "width": 1024,
+            "height": 1024,
+            "steps": 26,
             "n": 1
         },
         "nsfw": False,
@@ -1614,9 +1782,9 @@ def fetch_ai_image_bytes(enhanced_prompt):
         f"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/{random.randint(120,134)}.0.0.0 Mobile Safari/537.36",
     ]
     endpoints = [
-        f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=1024&height=1024&seed={seed}&nologo=true",
-        f"https://image.pollinations.ai/prompt/{encoded}?model=turbo&width=1024&height=1024&seed={seed+1}&nologo=true",
-        f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&seed={seed+2}&nologo=true",
+        f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=1536&height=1536&seed={seed}&nologo=true",
+        f"https://image.pollinations.ai/prompt/{encoded}?model=turbo&width=1536&height=1536&seed={seed+1}&nologo=true",
+        f"https://image.pollinations.ai/prompt/{encoded}?width=1536&height=1536&seed={seed+2}&nologo=true",
     ]
     for url in endpoints:
         try:
@@ -1654,9 +1822,9 @@ def ai_generate_image(m):
                 generated = background
             else:
                 generated = generated.convert('RGB')
-            generated.thumbnail((1024, 1024))
+            generated.thumbnail((1536, 1536))
             bio = io.BytesIO()
-            generated.save(bio, format='JPEG', quality=88, optimize=True)
+            generated.save(bio, format='JPEG', quality=93, optimize=True)
             bio.seek(0)
         bio.name = 'mishra_hd_art.jpg'
         bot.send_photo(
@@ -1849,9 +2017,9 @@ def resolve_action_target(m):
     if token.startswith('@'):
         uname = token.lstrip('@').lower()
         with DB_LOCK, connect() as c:
-            r = c.execute('SELECT user_id, name FROM global_users WHERE lower(replace(username, "@", ""))=? LIMIT 1', (uname,)).fetchone()
+            r = c.execute('SELECT user_id, name FROM global_users WHERE lower(replace(username, '@', ''))=? LIMIT 1', (uname,)).fetchone()
             if not r:
-                r = c.execute('SELECT user_id, name FROM stats WHERE lower(replace(username, "@", ""))=? ORDER BY last_active DESC LIMIT 1', (uname,)).fetchone()
+                r = c.execute('SELECT user_id, name FROM stats WHERE lower(replace(username, '@', ''))=? ORDER BY last_active DESC LIMIT 1', (uname,)).fetchone()
         if r:
             return r['user_id'], (r['name'] or token)
         return None, token
@@ -2479,14 +2647,12 @@ def broadcast_cmd(m):
     if group(m):
         return bot.reply_to(m, '⛔ <b>Broadcast Restriction:</b> /broadcast command sirf Bot ke DM (Private Chat) mein use ki ja sakti hai, group chats mein nahi!')
 
-    # Check OWNER_ID if configured on Render
-    owner_id_env = os.getenv('OWNER_ID', '').strip()
-    if owner_id_env and str(uid) != owner_id_env:
+    # Strictly restrict /broadcast to OWNER_ID
+    if uid != OWNER_ID:
         return bot.reply_to(
             m,
             f"⛔ <b>Access Denied!</b>\n"
-            f"Aapki Telegram User ID (<code>{uid}</code>) Render ke <code>OWNER_ID</code> (<code>{owner_id_env}</code>) se match nahi ho rahi hai.\n"
-            f"Sahi OWNER_ID Render Environment mein set karein."
+            f"Aapki Telegram User ID (<code>{uid}</code>) bot ke <code>OWNER_ID</code> (<code>{OWNER_ID}</code>) se match nahi ho rahi hai."
         )
 
     p = (m.text or '').split(maxsplit=1)
@@ -2671,6 +2837,7 @@ def broadcast_callback(call):
         threading.Thread(target=run_broadcast, daemon=True).start()
 
 # ---------------- SECRET WHISPER SYSTEM (INLINE + BUTTONS + 3 MODES) ----------------
+@bot.message_handler(commands=['whisper'])
 def whisper_cmd(m):
     if group(m):
         safe_delete(m.chat.id, m.message_id)
@@ -2866,7 +3033,7 @@ def ttt_status_text(game):
     turn_sym = '❌' if game['turn'] == 'X' else '⭕'
     return header + f"👉 <b>Turn:</b> {turn_mention} ({turn_sym})"
 
-@bot.message_handler(commands=['ttt', 'tictactoe'])
+@bot.message_handler(commands=['__disabled_ttt'])
 def start_ttt(m):
     if not group(m):
         return bot.reply_to(m, 'Use /ttt in a group to play with friends!')
@@ -2992,13 +3159,39 @@ def stylize_text(txt):
     results.append(f"• <code>꧁༒☬ {esc(txt)} ☬༒꧂</code>")
     return "\n".join(results)
 
+def groq_stylish_designs(name):
+    if not GROQ_API_KEY:
+        return None
+    import urllib.request
+    models=[]
+    if GROQ_MODEL: models.append(GROQ_MODEL)
+    for model in ['llama-3.3-70b-versatile','openai/gpt-oss-20b','llama-3.1-8b-instant']:
+        if model not in models: models.append(model)
+    prompt=(f'Create exactly 6 distinct copyable Telegram display-name designs for: {name}. '
+            'Use varied Unicode typography, hearts, stars and decorative symbols. Keep the original name readable. '
+            'Return only six lines, no numbering, no markdown, no explanations.')
+    for model in models:
+        try:
+            payload=json.dumps({'model':model,'messages':[{'role':'user','content':prompt}],
+                                'temperature':1.0,'max_tokens':250}).encode('utf-8')
+            req=urllib.request.Request('https://api.groq.com/openai/v1/chat/completions',data=payload,
+                headers={'Authorization':f'Bearer {GROQ_API_KEY}','Content-Type':'application/json'},method='POST')
+            with urllib.request.urlopen(req,timeout=12) as resp: data=json.loads(resp.read().decode('utf-8'))
+            lines=[x.strip().lstrip('•-*0123456789. ') for x in data['choices'][0]['message']['content'].splitlines() if x.strip()]
+            lines=lines[:6]
+            if len(lines) >= 3: return '\n'.join('• <code>'+esc(x[:100])+'</code>' for x in lines[:6])
+        except Exception as e: log.debug('Groq stylish model %s failed: %s',model,e)
+    return None
+
 @bot.message_handler(commands=['style', 'stylish', 'font'])
 def stylish_cmd(m):
     p = (m.text or '').split(maxsplit=1)
     src = p[1].strip() if len(p) > 1 else ((m.reply_to_message.text or '').strip() if m.reply_to_message else '')
     if not src:
         return bot.reply_to(m, 'Usage: <code>/style Your Name</code> (tap any generated style to copy!)')
-    bot.reply_to(m, f'✨ <b>Stylish Designs (Tap to copy):</b>\n\n{stylize_text(src[:80])}')
+    generated=groq_stylish_designs(src[:60])
+    designs=generated or stylize_text(src[:80])
+    bot.reply_to(m, f'✨ <b>Stylish Designs (Tap to copy):</b>\n\n{designs}')
 
 # ---------------- HARD CRICKET & SPIRITUAL QUIZ GAME (AI-FIRST + 70+ UNIQUE QUESTIONS + ZERO REPEAT) ----------------
 HARD_QUIZ_BANK = [
@@ -3134,20 +3327,10 @@ def generate_ai_quiz_question(category_filter, asked_set):
                 f"Avoid these previously asked questions, including close paraphrases: [{avoid_str}]. "
                 "Return ONLY JSON: {\"question\":\"...\",\"answer\":\"...\",\"aliases\":[\"...\"]}"
             )
-        # Use the same configured Groq model as /ai first, then try fallbacks.
-        configured_model = str(GROQ_MODEL or os.getenv('GROQ_MODEL', '')).strip().strip("'").strip('"')
-        candidate_models = []
-        if configured_model:
-            candidate_models.append(configured_model)
-        for fallback_model in [
-            'openai/gpt-oss-20b',
-            'llama-3.3-70b-versatile',
-            'llama-3.1-8b-instant',
-            'openai/gpt-oss-120b'
-        ]:
-            if fallback_model not in candidate_models:
-                candidate_models.append(fallback_model)
-
+        configured_model = str(GROQ_MODEL or os.getenv('GROQ_MODEL', '')).strip().strip("'").strip('\"')
+        candidate_models = [configured_model] if configured_model else []
+        for fallback_model in ['openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'openai/gpt-oss-120b']:
+            if fallback_model not in candidate_models: candidate_models.append(fallback_model)
         for mod_name in candidate_models:
             try:
                 payload = json.dumps({
@@ -3373,7 +3556,7 @@ def hc_status_text(game):
         lines.append("👇 <i>Dono players chupke se 1 se 6 tak apna number chunein:</i>")
     return "\n".join(lines)
 
-@bot.message_handler(commands=['handcricket', 'hc'])
+@bot.message_handler(commands=['__disabled_hc'])
 def handcricket_cmd(m):
     if not group(m):
         return bot.reply_to(m, 'Use /handcricket in a group to play!')
@@ -3678,7 +3861,7 @@ def check_spy_clue_message(m):
             SPY_GAMES[target_gid]['msg_id'] = sent.message_id
     return True
 
-@bot.message_handler(commands=['spy', 'undercover'])
+@bot.message_handler(commands=['__disabled_spy'])
 def spy_cmd(m):
     if not group(m):
         return bot.reply_to(m, 'Use /spy in a group with 3+ friends!')
@@ -4218,7 +4401,7 @@ def tod_text(wheel):
         f"👉 <b>{esc(wheel['task'])}</b>"
     )
 
-@bot.message_handler(commands=['tod', 'spin'])
+@bot.message_handler(commands=['__disabled_tod'])
 def tod_cmd(m):
     if not group(m):
         return bot.reply_to(m, 'Use /tod in a group!')
@@ -4354,7 +4537,8 @@ def monitor(m):
             c.execute('DELETE FROM global_afk WHERE user_id=?', (uid,))
             c.execute('DELETE FROM afk WHERE user_id=?', (uid,))
     if away:
-        AFK_NOTICE.pop((chat,uid), None)
+        for k in [k for k in AFK_NOTICE if len(k) >= 2 and k[0] == chat and k[1] == uid]:
+            AFK_NOTICE.pop(k, None)
         bot.reply_to(m, f'👋 Welcome back {esc(user_name(m.from_user))}! Away for <b>{duration_text(time.time()-away["since"])}</b>.')
 
     # Detect AFK mentions
@@ -4369,7 +4553,7 @@ def monitor(m):
             start_byte, end_byte = ent.offset * 2, (ent.offset + ent.length) * 2
             username = encoded[start_byte:end_byte].decode('utf-16-le', errors='ignore').lstrip('@').lower()
             with DB_LOCK, connect() as c:
-                r = c.execute('SELECT user_id,name,username FROM global_users WHERE lower(replace(username, "@", ""))=? LIMIT 1', (username,)).fetchone()
+                r = c.execute('SELECT user_id,name,username FROM global_users WHERE lower(replace(username, '@', ''))=? LIMIT 1', (username,)).fetchone()
             if r:
                 class CachedUser: pass
                 u = CachedUser(); u.id=r['user_id']; u.first_name=r['name']; u.username=r['username']; targets[u.id]=u

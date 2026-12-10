@@ -96,3 +96,14 @@ The Blueprint uses Render's Starter web-service plan because persistent disks ar
 - Flood protection is intentionally simple and should be tuned for your group's traffic. It applies a mute until an admin manually unmutes the member.
 - SQLite is suitable for a small/medium bot. For very high traffic, move to PostgreSQL.
 - Never commit your bot token or database file to GitHub.
+
+
+## Neon PostgreSQL (Render)
+
+This build uses Neon PostgreSQL whenever `DATABASE_URL` is present; otherwise it falls back to local SQLite for development. Create a separate Neon project for each bot and set that project's pooled or direct connection string as the Render service's `DATABASE_URL` (keep it private). Also set `OWNER_ID=8359672175`, `GROQ_API_KEY`, and `GROQ_MODEL` in that service. PostgreSQL tables are created automatically on startup. The old SQLite database is not imported automatically; this release starts with an empty Neon database unless you separately migrate a verified SQLite backup.
+
+Owner commands: `/addrank @username 500`, `/setrank @username 500`, `/removerank @username 100`, `/addcoins @username 500`, `/setcoins @username 1000`. The username must already be known to the bot (Telegram Bot API cannot resolve an arbitrary unseen username to a numeric user ID). Rank adjustment changes the overall count; weekly/daily leaderboards remain based on actual message events.
+
+Groq quiz generation tries the configured model and fallback models. It is not literally unlimited: Groq rate limits, quotas, model availability and network outages can temporarily prevent new questions. Asked questions are stored per chat/category in the database.
+
+Telegram Bot API cannot enumerate all group members or resolve arbitrary unseen usernames. Ship selection therefore uses members the bot has previously observed. Ban/mute/promote/demote can target replies, numeric IDs, Telegram text mentions, or usernames already known to the bot.
